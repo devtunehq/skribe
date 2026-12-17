@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { markdownRangeFromPlainRange, renderedMarkdownSnippet } from "../src/markdownRanges.ts";
+import { markdownRangeFromPlainRange, renderedMarkdownSnippet, tableCellLinkRange } from "../src/markdownRanges.ts";
 import {
   buildSelectionFromMarkdownRange,
   deleteSelectionDraftFromMarkdown,
@@ -84,4 +84,22 @@ test("deletion keeps partially selected heading markers and adjacent code fences
   const code = "```js\r\nalert(1);\r\n```";
   assert.equal(remove(code + "\r\n\r\nDelete me\r\n", "Delete me"), code + "\r\n");
   assert.equal(remove(code + "\r\n\r\nKeep me\r\n", "alert(1);"), "Keep me\r\n");
+});
+
+test("table link offsets stay within the selected cell even when a label repeats", () => {
+  const markdown = "| A | B |\n| --- | --- |\n| N/A | N/A |\n| N/A | N/A N/A |";
+  const start = markdown.lastIndexOf("N/A");
+  assert.deepEqual(tableCellLinkRange(markdown, 2, 1, 4, "N/A"), { start, end: start + 3 });
+  assert.equal(tableCellLinkRange(markdown, 2, 1, 20, "N/A"), null);
+  assert.equal(tableCellLinkRange(markdown, 2, 0, 0, "B"), null);
+  assert.equal(tableCellLinkRange(markdown, 3, 0, 0, "N/A"), null);
+});
+
+test("table links recover a unique shifted label and replace an existing link as a whole", () => {
+  const markdown = "A | B\n--- | ---\nOne | 📝 A \\| B [Link](https://old.test) here";
+  const start = markdown.indexOf("[Link]");
+  const end = markdown.indexOf(" here");
+  assert.deepEqual(tableCellLinkRange(markdown, 1, 1, 80, "Link"), { start, end });
+  assert.equal(tableCellLinkRange(markdown, 1, 1, 80, "ink"), null);
+  assert.equal(tableCellLinkRange("A | B\n--- | ---\nX | a![icon](pic.png)b", 1, 1, 0, "ab"), null);
 });

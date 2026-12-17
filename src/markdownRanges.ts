@@ -1,4 +1,4 @@
-import { parseMarkdownBlocks, type BlockSourceRange, type MarkdownBlock } from "./document.ts";
+import { parseMarkdownBlocks, splitTableRow, type BlockSourceRange, type MarkdownBlock } from "./document.ts";
 
 export interface MarkdownBlockLineSpan {
   id: string;
@@ -219,4 +219,57 @@ export function markdownOffsetFromPlainOffset(markdown: string, plainOffset: num
   return character.linkEnd !== undefined && character.sourceIndex === (character.linkLabelEnd ?? 0) - 1
     ? character.linkEnd
     : character.sourceIndex + 1;
+}
+
+// DOM row zero is the header. Body rows follow the Markdown separator.
+// Map only inside the selected cell so a repeated label in another row
+// can never receive the link. Leave other cells and their spacing intact.
+export function tableCellLinkRange(
+  markdown: string,
+  rowIndex: number,
+  columnIndex: number,
+  plainStart: number,
+  selectedText: string
+): BlockSourceRange | null {
+  if (rowIndex < 0 || columnIndex < 0 || !selectedText.trim()) return null;
+  const lineStart = characterIndexForLine(markdown, rowIndex === 0 ? 1 : rowIndex + 2);
+  const lineEnd = markdown.indexOf("\n", lineStart);
+  const line = markdown.slice(lineStart, lineEnd < 0 ? undefined : lineEnd);
+  const ranges: BlockSourceRange[] = [];
+  const cell = splitTableRow(line, ranges)[columnIndex];
+  if (!cell) return null;
+
+  const characters = visibleMarkdownCharacters(cell);
+  const visible = characters.map(char => cell[char.sourceIndex]).join("");
+  if (visible.slice(plainStart, plainStart + selectedText.length) !== selectedText) {
+    // Offsets can drift after formatting. Only relocate a unique match.
+    plainStart = visible.indexOf(selectedText);
+    if (plainStart < 0 || plainStart !== visible.lastIndexOf(selectedText)) return null;
+  }
+  const first = characters[plainStart];
+  const last = characters[plainStart + selectedText.length - 1];
+  if (!first || !last) return null;
+  // Replace an existing link only as a whole. Never swallow hidden syntax
+  // (for example an image between two words) or nest a link inside a link.
+  const range = { start: first.sourceIndex, end: last.sourceIndex + 1 };
+  if (first.linkStart !== undefined || last.linkEnd !== undefined) {
+    if (first.linkStart === undefined || last.linkEnd === undefined || first.linkStart !== last.linkStart ||
+        range.start !== first.linkLabelStart || range.end !== last.linkLabelEnd) return null;
+    range.start = first.linkStart;
+    range.end = last.linkEnd;
+  } else if (cell.slice(range.start, range.end) !== selectedText) return null;
+
+  // The parser trims surrounding space and unescapes pipes. Walk the
+  // original source to preserve those escapes outside the selection.
+  const { start, end } = ranges[columnIndex];
+  const raw = line.slice(start, end);
+  let cursor = start + raw.length - raw.trimStart().length;
+  let from = cursor;
+  for (let i = 0; i < range.end; i++) {
+    if (i === range.start) from = cursor;
+    if (line[cursor] === "\\") cursor++;
+    if (line[cursor] !== cell[i]) return null;
+    cursor++;
+  }
+  return { start: lineStart + from, end: lineStart + cursor };
 }

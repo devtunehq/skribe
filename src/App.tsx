@@ -134,6 +134,7 @@ import {
   markdownOffsetFromPlainOffset,
   markdownRangeFromPlainRange,
   renderedMarkdownSnippet,
+  tableCellLinkRange,
   visibleMarkdownCharacters
 } from "./markdownRanges";
 import {
@@ -203,6 +204,7 @@ type LinkTargetState = {
   plainStart: number;
   plainEnd: number;
   markdownAtOpen: string;
+  tableCell?: { row: number; column: number };
 };
 type ClipboardPayload = {
   plainText: string;
@@ -918,6 +920,16 @@ function caretRangeFromPoint(x: number, y: number) {
 }
 
 function applyMarkdownLinkToSelection(markdown: string, target: LinkTargetState, href: string) {
+  if (target.tableCell) {
+    if (markdown !== target.markdownAtOpen) return null;
+    const { row, column } = target.tableCell;
+    const range = tableCellLinkRange(markdown, row, column, target.plainStart, target.selectedText);
+    if (!range) return null;
+    const label = escapeMarkdownLinkLabel(target.selectedText).replace(/\|/g, "\\|");
+    const url = escapeMarkdownLinkHref(href).replace(/\|/g, "%7C");
+    return `${markdown.slice(0, range.start)}[${label}](${url})${markdown.slice(range.end)}`;
+  }
+
   const range =
     markdown === target.markdownAtOpen
       ? markdownRangeFromPlainRange(markdown, target.plainStart, target.plainEnd)
@@ -4029,10 +4041,25 @@ function useSkribeController() {
     if (!position) return;
 
     const selectedText = range.toString();
-    const beforeSelection = range.cloneRange();
-    beforeSelection.selectNodeContents(editableBlock);
-    beforeSelection.setEnd(range.startContainer, range.startOffset);
-    const plainStart = beforeSelection.toString().length;
+    const current = stateRef.current;
+    if (!current) return;
+    const isTable = editableBlock instanceof HTMLTableElement;
+    const markdown = isTable ? stateWithPendingLiveCanvasEdit(current).markdown : current.markdown;
+    const block = findBlockById(markdown, blockId);
+    let tableCell: LinkTargetState["tableCell"];
+    let scope = editableBlock;
+    if (isTable) {
+      const cell = startElement?.closest("th, td");
+      const row = cell?.parentElement;
+      if (!(cell instanceof HTMLTableCellElement) || !(row instanceof HTMLTableRowElement) ||
+          !cell.contains(range.endContainer) || cell.closest("table") !== editableBlock || block?.type !== "table") {
+        showTransientToast("Select text in a single table cell to add a link.");
+        return;
+      }
+      scope = cell;
+      tableCell = { row: row.rowIndex, column: cell.cellIndex };
+    }
+    const plainStart = plainOffsetInEditableBlock(scope, range.startContainer, range.startOffset);
     const savedRange = range.cloneRange();
     selectionRangeRef.current = savedRange.cloneRange();
     linkRangeRef.current = savedRange;
@@ -4041,10 +4068,8 @@ function useSkribeController() {
       selectedText,
       plainStart,
       plainEnd: plainStart + selectedText.length,
-      markdownAtOpen: blockNodeToMarkdown(
-        editableBlock,
-        stateRef.current ? findBlockById(stateRef.current.markdown, blockId)?.type : undefined
-      )
+      tableCell,
+      markdownAtOpen: tableCell && block ? block.text : blockNodeToMarkdown(editableBlock, block?.type)
     };
     setLinkDraft(existingHref || "https://");
     setLinkPopover(position);
@@ -4057,7 +4082,16 @@ function useSkribeController() {
     const currentState = stateRef.current;
     if (href && target && currentState) {
       const block = findBlockById(stateWithPendingLiveCanvasEdit(currentState).markdown, target.blockId);
-      const linkedText = block ? applyMarkdownLinkToSelection(block.text, target, href) : null;
+      const matchingType = block && (block.type === "table") === Boolean(target.tableCell);
+      const linkedText = matchingType ? applyMarkdownLinkToSelection(block.text, target, href) : null;
+      // A stale or ambiguous table selection must never fall through to
+      // the generic DOM insertion, which can replace adjacent cells.
+      if (target.tableCell && (!linkedText || linkedText === block?.text)) {
+        if (!linkedText) showTransientToast("Select the table text again before adding a link.");
+        clearCanvasSelectionState();
+        setLinkDraft("");
+        return;
+      }
       if (block && linkedText && linkedText !== block.text) {
         commit(
           (state) => ({
@@ -4089,7 +4123,7 @@ function useSkribeController() {
 
       const editableBlock = getEditableBlockForRange(range);
       const blockId = editableBlock?.dataset.blockId;
-      if (!editableBlock || !blockId) return;
+      if (!editableBlock || !blockId || editableBlock instanceof HTMLTableElement) return;
 
       const selectedText = range.toString();
       if (!selectedText.trim()) return;
