@@ -565,3 +565,33 @@ test("concurrent saves from one base have one winner and acknowledge the draft o
     await server.stop();
   }
 });
+
+test("checkpoints and stale saves preserve edits made by another program", async () => {
+  const server = await startServer();
+  try {
+    const { payload: initial } = await jsonRequest(server.baseUrl, "/api/document");
+    const path = initial.fileInfo.markdownPath;
+    const outside = "# From another editor\n\nUnsynced paragraph\n";
+    await writeFile(path, outside);
+    await jsonRequest(server.baseUrl, "/api/checkpoint", { method: "POST", body: "{}" });
+    assert.equal(await readFile(path, "utf8"), outside);
+    const save = (base) => jsonRequest(server.baseUrl, "/api/document", {
+      method: "PUT",
+      body: JSON.stringify({ documentId: initial.id, baseUpdatedAt: base.review.updatedAt,
+        markdown: "My pending draft\n", review: base.review })
+    });
+    assert.equal((await save(initial)).response.status, 409);
+    assert.equal(await readFile(path, "utf8"), outside);
+    const { payload: refreshed } = await jsonRequest(server.baseUrl, "/api/document");
+    assert.equal(refreshed.markdown, outside);
+    assert.notEqual(refreshed.review.updatedAt, initial.review.updatedAt);
+    assert.equal((await save(refreshed)).response.status, 200);
+    assert.equal(await readFile(path, "utf8"), "My pending draft\n");
+    await rm(path);
+    const { payload: latest } = await jsonRequest(server.baseUrl, "/api/document");
+    assert.equal((await save(latest)).response.status, 409);
+    assert.equal(existsSync(path), false);
+  } finally {
+    await server.stop();
+  }
+});

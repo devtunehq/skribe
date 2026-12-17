@@ -4,7 +4,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { createInterface } from "node:readline/promises";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
-import { cp, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, extname, join, normalize, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -161,6 +161,8 @@ const writeDocument = serialWriter();
 const writeCheckpoint = serialWriter();
 let checkpointTimer = null;
 let documentMemory = null;
+// The browser's version does not cover changes made outside this process.
+let diskMarkdown = null;
 let settingsMemory = null;
 let agentRunning = false;
 let skillRegistryCache = null;
@@ -1689,6 +1691,7 @@ async function loadDocumentIntoMemory() {
           activeTurn: normalizedSession.status === "running" ? normalizedSession.activeTurn : null
         };
 
+  diskMarkdown = markdown;
   documentMemory = {
     id: activeDocument.id,
     markdown,
@@ -2457,14 +2460,58 @@ function checkpoint() {
   return writeCheckpoint(persistCheckpoint);
 }
 
+class DraftChanged extends Error {}
+
+async function readDiskDraft() {
+  try {
+    return await readFile(activeDocument.markdownPath, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function nextVersion(previous) {
+  return new Date(Math.max(Date.now(), (Date.parse(previous) || 0) + 1)).toISOString();
+}
+
+// Run inside the document queue. Refresh on reconnect so a rejected save
+// can be resolved by reloading without restarting the local server.
+async function refreshDiskDraft() {
+  const markdown = await readDiskDraft();
+  if (markdown === diskMarkdown || markdown === null) return;
+  await ensureRevisionHistory(markdown);
+  const current = getDocument();
+  diskMarkdown = markdown;
+  setDocument({
+    ...current,
+    markdown,
+    review: { ...current.review, updatedAt: nextVersion(current.review.updatedAt) }
+  }, "document:external-change");
+}
+
+async function persistDraft(target, markdown) {
+  // Session updates and file handoffs must never rewrite an unchanged draft.
+  if (markdown === diskMarkdown) return;
+  const tmp = `${target.markdownPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await writeFile(tmp, markdown, "utf8");
+    if (target !== activeDocument || await readDiskDraft() !== diskMarkdown) throw new DraftChanged();
+    await rename(tmp, target.markdownPath);
+    diskMarkdown = markdown;
+  } finally {
+    await rm(tmp, { force: true });
+  }
+}
+
 async function persistCheckpoint() {
   if (!documentMemory) return;
   const snapshot = documentMemory;
   const target = activeDocument;
   await mkdir(target.docDir, { recursive: true });
   await mkdir(dirname(target.markdownPath), { recursive: true });
+  await persistDraft(target, snapshot.markdown);
   await Promise.all([
-    atomicWrite(target.markdownPath, snapshot.markdown),
     atomicWrite(target.reviewPath, JSON.stringify(snapshot.review, null, 2)),
     atomicWrite(target.sessionPath, JSON.stringify(snapshot.agentSession, null, 2))
   ]);
@@ -2647,17 +2694,26 @@ const documentWrites = new Set([
 
 async function handleApi(req, res) {
   const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+  if (req.method === "GET" && (url.pathname === "/api/document" || url.pathname === "/api/events")) {
+    return writeDocument(async () => {
+      await writeCheckpoint(refreshDiskDraft);
+      return routeApi(req, res, url);
+    });
+  }
   if (!documentWrites.has(`${req.method} ${url.pathname}`)) return routeApi(req, res, url);
 
   // Buffer first so a slow sender doesn't stall other document writes.
   const body = await parseBody(req);
-  return writeDocument(() => {
+  return writeDocument(async () => {
     // A delayed save must never write through to a different file opened
     // via the CLI. Older clients don't send a document id.
     const id = body.document?.id ?? body.documentId;
     if (id !== undefined && id !== getDocument().id) {
       sendJson(res, 409, { error: "The active document changed" });
       return true;
+    }
+    if (req.method === "PUT" || url.pathname === "/api/revisions/restore" || body.document) {
+      if (await readDiskDraft() !== diskMarkdown) throw new DraftChanged();
     }
     return routeApi(req, res, url, body);
   });
@@ -2847,11 +2903,15 @@ async function routeApi(req, res, url, documentBody) {
 
   if (req.method === "PUT" && url.pathname === "/api/document") {
     const body = documentBody;
-    const markdown = typeof body.markdown === "string" ? body.markdown : "";
+    if (typeof body.markdown !== "string") {
+      sendJson(res, 400, { error: "Markdown is required" });
+      return true;
+    }
+    const markdown = body.markdown;
     const review = body.review && typeof body.review === "object" ? body.review : defaultReview;
     const previousMarkdown = getDocument().markdown;
     const currentUpdatedAt = getDocument().review?.updatedAt;
-    const updatedAt = new Date(Math.max(Date.now(), (Date.parse(currentUpdatedAt) || 0) + 1)).toISOString();
+    const updatedAt = nextVersion(currentUpdatedAt);
     const incomingUpdatedAt = review.updatedAt;
 
     // Compare the version the editor actually saw. A local keystroke made
@@ -4271,6 +4331,10 @@ function createAppServer() {
 
       serveStatic(req, res);
     } catch (error) {
+      if (error instanceof DraftChanged) {
+        sendJson(res, 409, { error: "The draft was changed or removed on disk" });
+        return;
+      }
       console.error(error);
       sendJson(res, 500, { error: "Internal server error" });
     }

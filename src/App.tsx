@@ -1,5 +1,9 @@
 import React, { use, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { MultiFileDiff } from "@pierre/diffs/react";
+import { DraftRecoveryDialog } from "./DraftRecoveryDialog";
+import {
+  discardCopy, draftKey, forgetDraft, markWriterActive, rememberDraft, type RecoveryCopy
+} from "./draftRecovery";
 import {
   Bold,
   Check,
@@ -1081,6 +1085,9 @@ function useSkribeController() {
   const pendingSave = useRef(false);
   const writing = useRef<Promise<void> | null>(null);
   const submitted = useRef<DocumentState | null>(null);
+  const restoringCopy = useRef<RecoveryCopy | null>(null);
+  const serializationFailed = useRef(false);
+  useEffect(() => markWriterActive(), []);
   const stateRef = useRef<DocumentState | null>(null);
   const saveRef = useRef<SaveState>("loading");
   const undoStackRef = useRef<HistorySnapshot[]>([]);
@@ -1172,7 +1179,7 @@ function useSkribeController() {
           setAppSettings(savedSettings);
           setSettingsDraft(savedSettings);
         }
-        if (!pendingSave.current && !liveEditTimerRef.current) setSaveState("saved");
+        if (!pendingSave.current && !liveEditTimerRef.current && !serializationFailed.current) setSaveState("saved");
       } catch {
         setSaveState("error");
       }
@@ -1229,7 +1236,7 @@ function useSkribeController() {
         setAgentRuntimeConfig(runtimeConfig);
         setAgentModelDraft(agentModelDraftFromConfiguredModel(runtimeConfig.configuredModel));
         if (!loadedSettings.toneOfVoiceSetupComplete) setFirstRunStep("agent");
-        if (!pendingSave.current && !liveEditTimerRef.current) setSaveState("saved");
+        if (!pendingSave.current && !liveEditTimerRef.current && !serializationFailed.current) setSaveState("saved");
       })
       .catch(() => setSaveState("error"));
   }, [
@@ -1270,6 +1277,7 @@ function useSkribeController() {
     (remote: DocumentState) => {
       const current = stateRef.current;
       const switchedDocument = Boolean(current && remote.id !== current.id);
+      if (serializationFailed.current) return;
       // A CLI handoff can arrive before the browser has had time to save.
       // Keep the old draft available for export instead of discarding it.
       if (switchedDocument && (liveEditTimerRef.current || pendingSave.current)) {
@@ -1637,7 +1645,9 @@ function useSkribeController() {
     let markdown = state.markdown;
     try {
       markdown = serializeCanvasMarkdown(state.markdown);
+      serializationFailed.current = false;
     } catch (error) {
+      serializationFailed.current = true;
       console.error("Unable to serialize editor contents", error);
       setSaveState("error");
       return state;
@@ -1656,7 +1666,8 @@ function useSkribeController() {
   }
 
   function stateWithPendingLiveCanvasEdit(state: DocumentState) {
-    return liveEditHistoryActiveRef.current || liveEditTimerRef.current !== null ? stateWithLiveCanvasEdit(state) : state;
+    return liveEditHistoryActiveRef.current || liveEditTimerRef.current !== null || serializationFailed.current
+      ? stateWithLiveCanvasEdit(state) : state;
   }
 
   // Always patch the source the DOM was rendered from. A quiet save may
@@ -1737,8 +1748,12 @@ function useSkribeController() {
     const current = stateRef.current;
     if (!current) return;
     const next = stateWithLiveCanvasEdit(current);
+    if (serializationFailed.current) return;
     if (next === current) {
-      if (!pendingSave.current) setSaveState("saved");
+      if (!pendingSave.current) {
+        forgetDraft(current);
+        setSaveState("saved");
+      }
       if (documentState && current.markdown !== documentState.markdown) {
         resetRenderedEditableBlocks();
         setDocumentState(current);
@@ -1757,6 +1772,16 @@ function useSkribeController() {
     // (e.g. from a just-split list item) — they now own the caret.
     pendingCaretRef.current = null;
     beginLiveEditHistory();
+    // Capture the edit before the debounce. A crash or forced reload may
+    // never dispatch beforeunload, visibilitychange or blur.
+    const current = stateRef.current;
+    if (current) {
+      try {
+        backUp(current, serializeCanvasMarkdown(current.markdown));
+      } catch {
+        setSaveState("error");
+      }
+    }
     if (!liveEditTimerRef.current) setSaveState("saving");
     if (liveEditTimerRef.current) window.clearTimeout(liveEditTimerRef.current);
     liveEditTimerRef.current = window.setTimeout(() => {
@@ -1770,8 +1795,12 @@ function useSkribeController() {
     const current = stateRef.current;
     if (!current) return;
     const next = stateWithLiveCanvasEdit(current);
+    if (serializationFailed.current) return;
     if (next === current) {
-      if (!pendingSave.current) setSaveState("saved");
+      if (!pendingSave.current) {
+        forgetDraft(current);
+        setSaveState("saved");
+      }
       return;
     }
     if (!liveEditHistoryActiveRef.current && !historyRestoreRef.current) pushUndoSnapshot(current);
@@ -1789,6 +1818,7 @@ function useSkribeController() {
     let base: DocumentState;
     try {
       base = stateWithPendingLiveCanvasEdit(current);
+      if (serializationFailed.current) return null;
       next = updater(base);
       if (!historyRestoreRef.current && next.markdown !== base.markdown) {
         pushUndoSnapshot(base);
@@ -1817,7 +1847,27 @@ function useSkribeController() {
     return next;
   }
 
+  function backUp(state: DocumentState, markdown: string) {
+    if (!rememberDraft(state, markdown)) {
+      setLastCopied("Browser recovery unavailable. Wait for Saved before closing.");
+    }
+  }
+
+  function restoreBrowserCopy(copy: RecoveryCopy, original: string) {
+    const current = stateRef.current;
+    if (!current || !copy.key.startsWith(draftKey(current)) || current.markdown !== original ||
+        pendingSave.current || liveEditTimerRef.current) return false;
+    const restored = commit((base) => ({
+      ...base, markdown: copy.markdown, review: { ...base.review, updatedAt: nowIso() }
+    }));
+    if (!restored) return false;
+    restoringCopy.current = copy;
+    void flushDocumentSave();
+    return true;
+  }
+
   function queueDocumentSave(next: DocumentState, delay = 350) {
+    backUp(next, next.markdown);
     stateEpochRef.current += 1;
     stateRef.current = next;
     pendingSave.current = true;
@@ -1849,13 +1899,20 @@ function useSkribeController() {
         }
         if (epoch !== stateEpochRef.current) return;
         pendingSave.current = false;
+        if (!liveEditTimerRef.current && !serializationFailed.current && saved.markdown === next.markdown) {
+          forgetDraft(next);
+          if (restoringCopy.current?.markdown === saved.markdown) {
+            discardCopy(restoringCopy.current);
+            restoringCopy.current = null;
+          }
+        }
         const current = stateRef.current;
         if (current && !isOlderDocument(saved, current)) {
           const merged = { ...saved, agentSession: current.agentSession ?? saved.agentSession };
           stateRef.current = merged;
           if (!shouldAvoidDocumentRenderWhileEditing(merged)) setDocumentState(merged);
         }
-        if (!liveEditTimerRef.current) setSaveState("saved");
+        if (!liveEditTimerRef.current && !serializationFailed.current) setSaveState("saved");
         refreshRevisions();
       })
       .catch((error) => {
@@ -1873,8 +1930,8 @@ function useSkribeController() {
   }
 
   function flushEditor() {
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
+    if (liveEditTimerRef.current || serializationFailed.current) {
+      if (liveEditTimerRef.current) window.clearTimeout(liveEditTimerRef.current);
       liveEditTimerRef.current = null;
       saveLiveCanvasDomQuietly();
       liveEditHistoryActiveRef.current = false;
@@ -1895,7 +1952,7 @@ function useSkribeController() {
       }
     };
     const warnIfUnsaved = (event: BeforeUnloadEvent) => {
-      if (!pendingSave.current && !liveEditTimerRef.current) return;
+      if (!pendingSave.current && !liveEditTimerRef.current && !serializationFailed.current) return;
       flush();
       event.preventDefault();
       event.returnValue = true;
@@ -4224,7 +4281,8 @@ function useSkribeController() {
   async function restoreRevision(revisionId: string) {
     if (!revisionId) return;
     const id = stateRef.current?.id;
-    if (liveEditTimerRef.current || pendingSave.current) await flushEditor();
+    if (liveEditTimerRef.current || pendingSave.current || serializationFailed.current) await flushEditor();
+    if (serializationFailed.current) return;
     if (pendingSave.current || liveEditTimerRef.current || id !== stateRef.current?.id) return;
     stateEpochRef.current += 1;
     const restoreEpoch = stateEpochRef.current;
@@ -4305,6 +4363,7 @@ function useSkribeController() {
 
   return {
     documentState,
+    restoreBrowserCopy,
     appSettings,
     settingsDraft,
     isSettingsOpen,
@@ -4514,6 +4573,7 @@ function SkribeShell() {
   const {
     appSettings,
     documentState,
+    restoreBrowserCopy,
     editorLanguage,
     isFlowMode,
     isLeftRailCollapsed,
@@ -4564,6 +4624,12 @@ function SkribeShell() {
         </button>
       ) : null}
       <SkribeOverlays />
+      <DraftRecoveryDialog
+        key={draftKey(documentState)}
+        storageKey={draftKey(documentState)}
+        saved={documentState.markdown}
+        onRestore={restoreBrowserCopy}
+      />
       {lastCopied ? <div className="toast">{lastCopied}</div> : null}
     </main>
   );

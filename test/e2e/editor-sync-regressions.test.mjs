@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
@@ -335,5 +335,62 @@ test("a slow first save cannot repaint or drop a later edit", async (t) => {
     await waitFor(cdp, "window.writes === 2 && Boolean(document.querySelector('.save-pill.is-saved'))");
     assert.equal(await readFile(markdownPath, "utf8"), "Start first second\n");
     assert.equal(await evaluate(cdp, "document.activeElement.textContent"), "Start first second");
+  });
+});
+
+// Model a tab going away without a chance to flush, using a real navigation
+// and a blocked transport. The new page has none of the old JS state.
+async function forceReload(cdp, baseUrl) {
+  // Accept Chromium's leave-page warning. The network is still blocked.
+  void cdp.once("Page.javascriptDialogOpening").then(() =>
+    cdp.send("Page.handleJavaScriptDialog", { accept: true })
+  );
+  await navigate(cdp, baseUrl);
+  await waitFor(cdp, "Boolean(document.querySelector('.recovery-dialog'))");
+  return evaluate(cdp, "document.querySelector('.recovery-dialog textarea').value");
+}
+
+const backupCount = "Object.keys(localStorage).filter(k => k.startsWith('skribe:unsaved:v1:')).length";
+
+test("an interrupted edit before autosave can be restored after a reload", async (t) => {
+  await withApp(t, "Start\n", async ({ browser: { cdp }, server, markdownPath }) => {
+    await placeCaretAtEnd(cdp, "block-0");
+    await evaluate(cdp, "window.fetch = () => new Promise(() => {}); true");
+    await insertText(cdp, " café 📝");
+    assert.equal(await evaluate(cdp, backupCount), 1);
+    assert.equal(await forceReload(cdp, server.baseUrl), "Start café 📝\n");
+    assert.equal(await readFile(markdownPath, "utf8"), "Start\n");
+    await evaluate(cdp, "document.querySelector('.recovery-dialog .primary-button').click()");
+    await waitFor(cdp, "Boolean(document.querySelector('.save-pill.is-saved')) && !document.querySelector('.recovery-dialog')");
+    assert.equal(await readFile(markdownPath, "utf8"), "Start café 📝\n");
+    assert.equal(await evaluate(cdp, backupCount), 0);
+    await navigate(cdp, server.baseUrl);
+    assert.equal(await evaluate(cdp, "document.querySelector('[data-block-id]').textContent"), "Start café 📝");
+  });
+});
+
+test("a save failure followed by reload keeps the local copy separate from newer disk text", async (t) => {
+  await withApp(t, "Start\n", async ({ browser: { cdp }, server, markdownPath }) => {
+    await placeCaretAtEnd(cdp, "block-0");
+    await evaluate(cdp, "window.fetch = () => Promise.reject(new Error('offline')); true");
+    await insertText(cdp, " local");
+    await waitFor(cdp, "Boolean(document.querySelector('.save-pill.is-error'))");
+    await writeFile(markdownPath, "Edited elsewhere\n");
+    assert.equal(await forceReload(cdp, server.baseUrl), "Start local\n");
+    assert.equal(await evaluate(cdp, "document.querySelector('[data-block-id]').textContent"), "Edited elsewhere");
+    await evaluate(cdp, "document.querySelector('.recovery-dialog .ghost-button').click()");
+    assert.equal(await evaluate(cdp, backupCount), 1);
+    assert.equal(await readFile(markdownPath, "utf8"), "Edited elsewhere\n");
+  });
+});
+
+test("an unavailable recovery store does not prevent a file save", async (t) => {
+  await withApp(t, "Start\n", async ({ browser: { cdp }, markdownPath }) => {
+    await placeCaretAtEnd(cdp, "block-0");
+    await evaluate(cdp, "Storage.prototype.setItem = () => {throw new DOMException('QuotaExceededError')}; true");
+    await insertText(cdp, " here");
+    await waitFor(cdp, "document.querySelector('.toast')?.textContent.includes('recovery unavailable')");
+    await waitFor(cdp, "Boolean(document.querySelector('.save-pill.is-saved'))");
+    assert.equal(await readFile(markdownPath, "utf8"), "Start here\n");
   });
 });

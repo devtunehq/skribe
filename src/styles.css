@@ -1,219 +1,4 @@
-/* Skribe — MotherDuck-flavored redesign
-   Playful blueprint on paper bag: warm Canvas Oat ground, Paper White surfaces,
-   crisp Ink hairlines, Aeonik Mono (Space Mono) chrome, Inter prose,
-   Sky Blue for interaction only, a single hard offset shadow for press feedback. */
-
-:root {
-  color-scheme: light;
-
-  /* MotherDuck palette */
-  --canvas-oat: #f4efea;
-  --paper-white: #ffffff;
-  --smoke-gray: #f8f8f7;
-  --ink: #383838;
-  --coal: #000000;
-  --slate: #818181;
-  --sky-blue: #6fc2ff;
-  --mellow-yellow: #ffde00;
-  --frost-blue: #ebf9ff;
-
-  /* decorative accents — borders/strokes only, never text or large fills */
-  --coral-red: #f38e84;
-  --sunset-orange: #f5b161;
-  --aqua-teal: #38c1b0;
-  --cerulean-blue: #54b4de;
-  --indigo-violet: #b291de;
-  --grape-purple: #7597ee;
-  --lime-green: #b3c419;
-  --golden-rod: #e1c427;
-
-  /* semantic mapping */
-  --bg: var(--canvas-oat);
-  --surface: var(--paper-white);
-  --surface-2: var(--smoke-gray);
-  --surface-hover: var(--frost-blue);
-  --text: var(--ink);
-  --text-strong: var(--coal);
-  --muted: var(--slate);
-  --faint: #a6a6a4;
-  --line: #e2dcd3; /* warm oat hairline */
-  --line-ink: var(--ink); /* blueprint hairline */
-  --accent: var(--sky-blue);
-  --accent-ink: var(--coal);
-  --danger: #d8584c;
-
-  --hard-shadow: -6px 6px 0 0 var(--ink);
-  --radius: 2px; /* controls */
-  --radius-card: 0px; /* cards/panels */
-
-  --font-mono: "Space Mono", "Aeonik Mono", ui-monospace, SFMono-Regular, Menlo,
-    Monaco, Consolas, monospace;
-  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system,
-    BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-serif: Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
-  --font-document: var(--font-sans);
-  --font-document-heading: var(--font-mono);
-  --document-heading-letter-spacing: 0.01em;
-
-  font-family: var(--font-sans);
-  background: var(--bg);
-  color: var(--text);
-}
-
-.app-shell[data-theme="newsprint"] {
-  color-scheme: light;
-  --canvas-oat: #f1eee8;
-  --paper-white: #fffdf8;
-  --smoke-gray: #f7f4ee;
-  --ink: #303030;
-  --coal: #111111;
-  --slate: #77706a;
-  --sky-blue: #8db9cb;
-  --mellow-yellow: #f2d35c;
-  --frost-blue: #eef5f4;
-  --coral-red: #d96b57;
-  --sunset-orange: #d99145;
-  --aqua-teal: #5ca99c;
-  --cerulean-blue: #5b9ab7;
-  --indigo-violet: #8d81ad;
-  --grape-purple: #7891c8;
-  --lime-green: #a1aa46;
-  --golden-rod: #c9ad38;
-  --bg: var(--canvas-oat);
-  --surface: var(--paper-white);
-  --surface-2: var(--smoke-gray);
-  --surface-hover: var(--frost-blue);
-  --text: var(--ink);
-  --text-strong: var(--coal);
-  --muted: var(--slate);
-  --faint: #aaa29b;
-  --line: #ded6c9;
-  --line-ink: var(--ink);
-  --accent: var(--coral-red);
-  --accent-ink: var(--coal);
-  --danger: #bd443a;
-}
-
-.app-shell[data-theme="sage"] {
-  color-scheme: light;
-  --canvas-oat: #edf3ea;
-  --paper-white: #fffef8;
-  --smoke-gray: #f5f8f1;
-  --ink: #30413a;
-  --coal: #122019;
-  --slate: #6f8077;
-  --sky-blue: #86c8ad;
-  --mellow-yellow: #f3d86c;
-  --frost-blue: #e4f4ee;
-  --coral-red: #e08b7d;
-  --sunset-orange: #d8a35a;
-  --aqua-teal: #47b89d;
-  --cerulean-blue: #65a6c1;
-  --indigo-violet: #9c91c7;
-  --grape-purple: #7f93c8;
-  --lime-green: #9db65a;
-  --golden-rod: #d3b94b;
-  --bg: var(--canvas-oat);
-  --surface: var(--paper-white);
-  --surface-2: var(--smoke-gray);
-  --surface-hover: var(--frost-blue);
-  --text: var(--ink);
-  --text-strong: var(--coal);
-  --muted: var(--slate);
-  --faint: #9dac9e;
-  --line: #d6e0d2;
-  --line-ink: var(--ink);
-  --accent: var(--sky-blue);
-  --accent-ink: var(--coal);
-  --danger: #c8554d;
-}
-
-.app-shell[data-theme="coral"] {
-  color-scheme: light;
-  --canvas-oat: #f7eee8;
-  --paper-white: #fffaf6;
-  --smoke-gray: #f8f1ed;
-  --ink: #403532;
-  --coal: #160f0d;
-  --slate: #806f68;
-  --sky-blue: #78b9d6;
-  --mellow-yellow: #ffd166;
-  --frost-blue: #fff1e9;
-  --coral-red: #ef8354;
-  --sunset-orange: #e9a45d;
-  --aqua-teal: #45b7a7;
-  --cerulean-blue: #4fa3c2;
-  --indigo-violet: #a58cc9;
-  --grape-purple: #7b8ed4;
-  --lime-green: #aeb85a;
-  --golden-rod: #d6b63d;
-  --bg: var(--canvas-oat);
-  --surface: var(--paper-white);
-  --surface-2: var(--smoke-gray);
-  --surface-hover: var(--frost-blue);
-  --text: var(--ink);
-  --text-strong: var(--coal);
-  --muted: var(--slate);
-  --faint: #ab9b93;
-  --line: #e7d8cd;
-  --line-ink: var(--ink);
-  --accent: var(--coral-red);
-  --accent-ink: var(--coal);
-  --danger: #bf4c3f;
-}
-
-.app-shell[data-theme="graphite"] {
-  color-scheme: dark;
-  --canvas-oat: #151816;
-  --paper-white: #20231f;
-  --smoke-gray: #282c27;
-  --ink: #e5dfd2;
-  --coal: #fbf4e8;
-  --slate: #aaa396;
-  --sky-blue: #80d4ff;
-  --mellow-yellow: #ffd84a;
-  --frost-blue: #253944;
-  --coral-red: #ff8b7e;
-  --sunset-orange: #f2b35f;
-  --aqua-teal: #5fd0bd;
-  --cerulean-blue: #79c3e6;
-  --indigo-violet: #b9a4e7;
-  --grape-purple: #95a9f2;
-  --lime-green: #c3d46a;
-  --golden-rod: #e8cf55;
-  --bg: var(--canvas-oat);
-  --surface: var(--paper-white);
-  --surface-2: var(--smoke-gray);
-  --surface-hover: var(--frost-blue);
-  --text: var(--ink);
-  --text-strong: var(--coal);
-  --muted: var(--slate);
-  --faint: #777165;
-  --line: #363c35;
-  --line-ink: #d6cfbf;
-  --accent: var(--sky-blue);
-  --accent-ink: #101412;
-  --danger: #ff8b7e;
-  --hard-shadow: -6px 6px 0 0 #030504;
-}
-
-.app-shell[data-document-font="sans"] {
-  --font-document: var(--font-sans);
-  --font-document-heading: var(--font-sans);
-  --document-heading-letter-spacing: 0;
-}
-
-.app-shell[data-document-font="serif"] {
-  --font-document: var(--font-serif);
-  --font-document-heading: var(--font-serif);
-  --document-heading-letter-spacing: 0;
-}
-
-.app-shell[data-document-font="mono"] {
-  --font-document: var(--font-mono);
-  --font-document-heading: var(--font-mono);
-  --document-heading-letter-spacing: 0;
-}
+@import "./design-system.css";
 
 * {
   box-sizing: border-box;
@@ -343,8 +128,8 @@ button {
 }
 
 .brand-mark {
-  width: 44px;
-  height: 44px;
+  width: var(--brand-size);
+  height: var(--brand-size);
   display: grid;
   place-items: center;
   overflow: hidden;
@@ -781,7 +566,7 @@ button {
 
 .save-pill,
 .agent-pill {
-  height: 34px;
+  height: var(--action-size);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -820,8 +605,8 @@ button {
 /* ---------- Buttons ---------- */
 
 .icon-button {
-  width: 34px;
-  height: 34px;
+  width: var(--action-size);
+  height: var(--action-size);
   display: inline-grid;
   place-items: center;
   border: 1px solid var(--line-ink);
@@ -939,7 +724,7 @@ button {
 
 .workspace {
   display: grid;
-  grid-template-columns: 250px minmax(420px, 1fr) 420px;
+  grid-template-columns: var(--rail-width) minmax(var(--canvas-min-width), 1fr) var(--review-width);
   min-height: calc(100vh - 64px - var(--status-bar-height));
   min-height: calc(100dvh - 64px - var(--status-bar-height));
 }
@@ -951,15 +736,15 @@ button {
 }
 
 .app-shell.left-collapsed .workspace {
-  grid-template-columns: 44px minmax(420px, 1fr) 420px;
+  grid-template-columns: var(--collapsed-width) minmax(var(--canvas-min-width), 1fr) var(--review-width);
 }
 
 .app-shell.right-collapsed .workspace {
-  grid-template-columns: 250px minmax(420px, 1fr) 44px;
+  grid-template-columns: var(--rail-width) minmax(var(--canvas-min-width), 1fr) var(--collapsed-width);
 }
 
 .app-shell.left-collapsed.right-collapsed .workspace {
-  grid-template-columns: 44px minmax(420px, 1fr) 44px;
+  grid-template-columns: var(--collapsed-width) minmax(var(--canvas-min-width), 1fr) var(--collapsed-width);
 }
 
 .left-rail {
@@ -979,7 +764,7 @@ button {
 
 .right-panel-content {
   display: grid;
-  grid-template-rows: 52px 1fr;
+  grid-template-rows: var(--toolbar-height) 1fr;
   /* Definite height (not just min-height) so the panel body scrolls internally
      instead of growing the shell taller than the viewport. Mirrors .center-pane. */
   height: calc(100vh - 64px - var(--status-bar-height));
@@ -990,7 +775,7 @@ button {
 .center-pane {
   min-width: 0;
   display: grid;
-  grid-template-rows: 52px 1fr;
+  grid-template-rows: var(--toolbar-height) 1fr;
   max-height: calc(100vh - 64px - var(--status-bar-height));
   overflow: hidden;
   background: var(--canvas-oat);
@@ -1318,8 +1103,8 @@ button {
 }
 
 .format-toolbar button {
-  width: 32px;
-  height: 32px;
+  width: var(--format-size);
+  height: var(--format-size);
   display: inline-grid;
   place-items: center;
   border: 0;
@@ -1465,7 +1250,7 @@ button {
 }
 
 .markdown-canvas > * {
-  max-width: 720px;
+  max-width: var(--manuscript-width);
   margin-left: auto;
   margin-right: auto;
 }
@@ -1491,14 +1276,14 @@ button {
 
 .markdown-canvas h1,
 .editable-heading.level-1 {
-  font-size: 40px;
+  font-size: var(--heading-1-size);
   font-weight: 700;
   margin: 0 auto 28px;
 }
 
 .markdown-canvas h2,
 .editable-heading.level-2 {
-  font-size: 26px;
+  font-size: var(--heading-2-size);
   font-weight: 700;
   margin-top: 48px;
   margin-bottom: 14px;
@@ -1536,8 +1321,8 @@ button {
 .markdown-canvas li,
 .editable-list-row .editable-text {
   font-family: var(--font-document);
-  font-size: 18px;
-  line-height: 1.7;
+  font-size: var(--body-size);
+  line-height: var(--body-leading);
   color: var(--text);
 }
 
@@ -1564,7 +1349,7 @@ button {
 
 .editable-quote .editable-text {
   font-family: var(--font-document);
-  font-size: 18px;
+  font-size: var(--body-size);
   line-height: 1.6;
 }
 
@@ -1614,13 +1399,13 @@ button {
 
 .editable-table-shell {
   position: relative;
-  width: min(100%, 720px);
+  width: min(100%, var(--manuscript-width));
   margin: 24px auto;
 }
 
 .editable-image-block {
   display: block;
-  width: min(100%, 720px);
+  width: min(100%, var(--manuscript-width));
   margin: 26px auto;
   padding: 0;
   border: 0;
@@ -1668,7 +1453,7 @@ button {
 
 .editable-thematic-break {
   display: block;
-  width: min(100%, 720px);
+  width: min(100%, var(--manuscript-width));
   margin: 26px auto;
   padding: 6px 0;
   border: 0;
@@ -1724,7 +1509,7 @@ button {
 
 .editable-table {
   width: 100%;
-  max-width: 720px;
+  max-width: var(--manuscript-width);
   margin: 0;
   border-collapse: collapse;
   border: 1px solid var(--line-ink);
@@ -2048,7 +1833,7 @@ button {
 }
 
 .editable-list-row {
-  max-width: 720px;
+  max-width: var(--manuscript-width);
   margin: 0 auto 12px;
   display: grid;
   grid-template-columns: 32px 1fr;
@@ -2089,11 +1874,11 @@ button {
 }
 
 .editable-quote {
-  max-width: 720px;
+  max-width: var(--manuscript-width);
 }
 
 .editable-code {
-  max-width: 720px;
+  max-width: var(--manuscript-width);
 }
 
 .editable-empty,
@@ -3921,22 +3706,6 @@ select:focus,
     min-width: 220px;
   }
 
-  .workspace {
-    grid-template-columns: 210px minmax(360px, 1fr) 360px;
-  }
-
-  .app-shell.left-collapsed .workspace {
-    grid-template-columns: 44px minmax(360px, 1fr) 360px;
-  }
-
-  .app-shell.right-collapsed .workspace {
-    grid-template-columns: 210px minmax(360px, 1fr) 44px;
-  }
-
-  .app-shell.left-collapsed.right-collapsed .workspace {
-    grid-template-columns: 44px minmax(360px, 1fr) 44px;
-  }
-
   .markdown-canvas {
     padding-left: 28px;
     padding-right: 28px;
@@ -4191,4 +3960,24 @@ select:focus,
   .thread-card.is-active {
     transform: none;
   }
+}
+
+.recovery-dialog p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.recovery-dialog textarea {
+  min-width: 0;
+  padding: 12px;
+  resize: vertical;
+  border: 1px solid var(--line);
+  color: var(--text);
+  background: var(--surface-2);
+  font: 14px/1.5 var(--font-mono);
+}
+
+.recovery-dialog .settings-dialog-actions {
+  flex-wrap: wrap;
 }
