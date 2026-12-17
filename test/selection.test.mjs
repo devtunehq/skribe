@@ -103,3 +103,24 @@ test("table links recover a unique shifted label and replace an existing link as
   assert.equal(tableCellLinkRange(markdown, 1, 1, 80, "ink"), null);
   assert.equal(tableCellLinkRange("A | B\n--- | ---\nX | a![icon](pic.png)b", 1, 1, 0, "ab"), null);
 });
+
+test("table offsets count literal markers exactly as rendered before repeated text", () => {
+  for (const [source, visible] of [
+    ["`a__`", "a__"],
+    ["`*x* ~~y~~`", "*x* ~~y~~"],
+    ["**a__**", "a__"],
+    ["_a**_", "a**"],
+    ["a**", "a**"],
+    ["[a__](https://example.com)", "a__"],
+    ["[a](other:scheme)", "[a](other:scheme)"],
+    ["![a](icon.png)", ""]
+  ]) {
+    const markdown = "A | B\n--- | ---\n" + source + " b b | next";
+    const start = markdown.indexOf("b b");
+    for (const i of [0, 2]) {
+      assert.deepEqual(tableCellLinkRange(markdown, 1, 0, visible.length + 1 + i, "b"),
+        { start: start + i, end: start + i + 1 }, source);
+    }
+  }
+  assert.equal(tableCellLinkRange("A | B\n--- | ---\n`b` b | next", 1, 0, 0, "b"), null);
+});

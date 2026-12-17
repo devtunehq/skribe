@@ -126,6 +126,7 @@ import {
   trimBlockText
 } from "./proposals";
 import type { InlineProposalChange, InlineProposalReview, ProposalChangeBlock } from "./proposals";
+import { inlineMarkdownTokens } from "./inlineMarkdown";
 import {
   clamp,
   getMarkdownBlockLineSpans,
@@ -818,84 +819,44 @@ function markdownToClipboardText(markdown: string) {
     .trim();
 }
 
-const inlineMarkdownPattern =
-  /`([^`]+)`|!\[([^\]\n]*)\]\(([^)\s]+)\)|\[([^\]\n]+)\]\(([^)\s]+)\)|<((?:https?|mailto):[^>\s]+)>|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*]+)\*|_([^_]+)_|\n/g;
-
-function safeRenderedMarkdownHref(href: string) {
-  const trimmed = href.trim();
-  if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
-  if (/^(?:https?:|mailto:)/i.test(trimmed)) return trimmed;
-  if (/^[a-z][a-z\d+.-]*:/i.test(trimmed)) return null;
-  return trimmed;
-}
-
 function inlineMarkdownNodes(markdown: string, keyPrefix = "inline") {
   if (!markdown) return null;
 
   const nodes: React.ReactNode[] = [];
-  let cursor = 0;
   let key = 0;
-
-  for (const match of markdown.matchAll(inlineMarkdownPattern)) {
-    const start = match.index ?? 0;
-    if (start > cursor) nodes.push(markdown.slice(cursor, start));
-
-    const [raw, code, imageAlt, imageSrc, linkLabel, linkHref, autolink, boldAsterisk, boldUnderscore, strike, italicAsterisk, italicUnderscore] = match;
+  for (const token of inlineMarkdownTokens(markdown)) {
+    if (token.kind === "text") {
+      nodes.push(token.text);
+      continue;
+    }
     const nodeKey = `${keyPrefix}-${key++}`;
-
-    if (code !== undefined) {
-      nodes.push(<code key={nodeKey}>{code}</code>);
-    } else if (imageSrc !== undefined) {
-      // Inline image: display through imagePreviewSrc but keep the original markdown
-      // src in data-md-src so htmlToInlineMarkdown round-trips it (the preview src
-      // may be rewritten to /api/assets for non-http paths).
+    if (token.kind === "image") {
+      // Keep the original source for round trips when the preview uses /api/assets.
       nodes.push(
         <img
           key={nodeKey}
           className="inline-image"
-          src={imagePreviewSrc(imageSrc)}
-          data-md-src={imageSrc}
-          alt={imageAlt ?? ""}
+          src={imagePreviewSrc(token.src)}
+          data-md-src={token.src}
+          alt={token.alt}
           loading="lazy"
         />
       );
-    } else if (linkLabel !== undefined && linkHref !== undefined) {
-      const safeHref = safeRenderedMarkdownHref(linkHref);
+    } else if (token.kind === "link") {
       nodes.push(
-        safeHref ? (
-          <a key={nodeKey} href={safeHref} target="_blank" rel="noreferrer">
-            {linkLabel}
-          </a>
-        ) : (
-          raw
-        )
+        <a key={nodeKey} href={token.href} target="_blank" rel="noreferrer">
+          {token.text}
+        </a>
       );
-    } else if (autolink !== undefined) {
-      // An autolink shows the URL itself as the link text (the <> are hidden).
-      const safeHref = safeRenderedMarkdownHref(autolink);
-      nodes.push(
-        safeHref ? (
-          <a key={nodeKey} href={safeHref} target="_blank" rel="noreferrer">
-            {autolink}
-          </a>
-        ) : (
-          raw
-        )
-      );
-    } else if (boldAsterisk !== undefined || boldUnderscore !== undefined) {
-      nodes.push(<strong key={nodeKey}>{boldAsterisk ?? boldUnderscore}</strong>);
-    } else if (strike !== undefined) {
-      nodes.push(<s key={nodeKey}>{strike}</s>);
-    } else if (italicAsterisk !== undefined || italicUnderscore !== undefined) {
-      nodes.push(<em key={nodeKey}>{italicAsterisk ?? italicUnderscore}</em>);
-    } else {
+    } else if (token.kind === "literal") {
+      nodes.push(token.text);
+    } else if (token.kind === "break") {
       nodes.push(<br key={nodeKey} />);
+    } else {
+      const Tag = token.kind;
+      nodes.push(<Tag key={nodeKey}>{token.text}</Tag>);
     }
-
-    cursor = start + raw.length;
   }
-
-  if (cursor < markdown.length) nodes.push(markdown.slice(cursor));
   return nodes;
 }
 

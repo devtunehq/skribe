@@ -1,3 +1,4 @@
+import { inlineMarkdownTokens } from "./inlineMarkdown.ts";
 import { parseMarkdownBlocks, splitTableRow, type BlockSourceRange, type MarkdownBlock } from "./document.ts";
 
 export interface MarkdownBlockLineSpan {
@@ -239,25 +240,31 @@ export function tableCellLinkRange(
   const cell = splitTableRow(line, ranges)[columnIndex];
   if (!cell) return null;
 
-  const characters = visibleMarkdownCharacters(cell);
-  const visible = characters.map(char => cell[char.sourceIndex]).join("");
+  const tokens = [...inlineMarkdownTokens(cell)];
+  const visible = tokens.map(token => token.text).join("");
   if (visible.slice(plainStart, plainStart + selectedText.length) !== selectedText) {
     // Offsets can drift after formatting. Only relocate a unique match.
     plainStart = visible.indexOf(selectedText);
     if (plainStart < 0 || plainStart !== visible.lastIndexOf(selectedText)) return null;
   }
-  const first = characters[plainStart];
-  const last = characters[plainStart + selectedText.length - 1];
-  if (!first || !last) return null;
-  // Replace an existing link only as a whole. Never swallow hidden syntax
-  // (for example an image between two words) or nest a link inside a link.
-  const range = { start: first.sourceIndex, end: last.sourceIndex + 1 };
-  if (first.linkStart !== undefined || last.linkEnd !== undefined) {
-    if (first.linkStart === undefined || last.linkEnd === undefined || first.linkStart !== last.linkStart ||
-        range.start !== first.linkLabelStart || range.end !== last.linkLabelEnd) return null;
-    range.start = first.linkStart;
-    range.end = last.linkEnd;
-  } else if (cell.slice(range.start, range.end) !== selectedText) return null;
+
+  // The renderer doesn't parse nested links. Only edit plain text or a
+  // whole link, never cross a token boundary or swallow an inline image.
+  let range: BlockSourceRange | undefined;
+  for (const token of tokens) {
+    if (plainStart >= token.text.length) {
+      plainStart -= token.text.length;
+      continue;
+    }
+    if (token.kind === "link" && plainStart === 0 && token.text === selectedText) {
+      range = token;
+    } else if (token.kind === "text" && plainStart + selectedText.length <= token.text.length) {
+      const start = token.start + plainStart;
+      range = { start, end: start + selectedText.length };
+    }
+    break;
+  }
+  if (!range) return null;
 
   // The parser trims surrounding space and unescapes pipes. Walk the
   // original source to preserve those escapes outside the selection.

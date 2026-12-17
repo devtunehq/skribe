@@ -287,3 +287,13 @@ test("a selection spanning two cells cannot insert a table link", async (t) => {
     assert.equal(await readFile(markdownPath, "utf8"), TABLE);
   });
 });
+
+test("table links target the first repeated word after literal code markers", async (t) => {
+  const md = "| A | B |\n| --- | --- |\n| `a__` b b | unchanged |\n";
+  await withApp(t, md, async ({ browser: { cdp }, markdownPath }) => {
+    await selectTableText(cdp, 1, 0, "b");
+    await applyTableLink(cdp, "https://example.com/first");
+    assert.equal(await waitForFileText(markdownPath, /example\.com\/first/),
+      md.replace("b b", "[b](https://example.com/first) b"));
+  });
+});
