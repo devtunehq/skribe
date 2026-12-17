@@ -1,10 +1,11 @@
-import { isThematicBreak, markdownBlockIdFromIndex, parseMarkdownImage } from "./document.ts";
-import type { MarkdownBlockIdentity } from "./document.ts";
+import { parseMarkdownBlocks, type BlockSourceRange, type MarkdownBlock } from "./document.ts";
 
 export interface MarkdownBlockLineSpan {
   id: string;
   startLine: number;
   endLine: number;
+  sourceStart: number;
+  sourceEnd: number;
   textStart: number;
   textEnd: number;
 }
@@ -30,187 +31,58 @@ export function characterIndexForLine(markdown: string, lineNumber: number) {
   return markdown.length;
 }
 
+// A block's displayed text uses LF. The source can use LF, CRLF or both.
+// Parse once with the real Markdown parser so the two block lists cannot drift.
+let cached: { markdown: string; blocks: MarkdownBlock[]; spans: MarkdownBlockLineSpan[] } | undefined;
+
 export function getMarkdownBlockLineSpans(markdown: string): MarkdownBlockLineSpan[] {
-  const normalizedMarkdown = markdown.replace(/\r\n/g, "\n");
-  const lines = normalizedMarkdown.split("\n");
-  const lineStarts: number[] = [];
+  return getMarkdownIndex(markdown).spans;
+}
+
+export function getMarkdownIndex(markdown: string) {
+  if (cached?.markdown === markdown) return cached;
+  const ranges: BlockSourceRange[] = [];
+  const blocks = parseMarkdownBlocks(markdown, ranges);
   let cursor = 0;
-  lines.forEach((line) => {
-    lineStarts.push(cursor);
-    cursor += line.length + 1;
-  });
-  const spans: MarkdownBlockLineSpan[] = [];
-  let paragraphStart: number | null = null;
-
-  const lineStart = (lineIndex: number) => lineStarts[lineIndex] ?? normalizedMarkdown.length;
-  const lineEnd = (lineIndex: number) => lineStart(lineIndex) + (lines[lineIndex]?.length ?? 0);
-  const textOffset = (lineIndex: number, text: string) => {
-    const index = lines[lineIndex]?.indexOf(text) ?? -1;
-    return lineStart(lineIndex) + Math.max(index, 0);
-  };
-  let blockIndex = 0;
-
-  const pushSpan = (
-    _block: MarkdownBlockIdentity,
-    startLine: number,
-    endLine: number,
-    textStart: number,
-    textEnd: number
-  ) => {
-    spans.push({
-      id: markdownBlockIdFromIndex(blockIndex),
-      startLine,
-      endLine,
-      textStart,
-      textEnd
-    });
-    blockIndex += 1;
-  };
-
-  const flushParagraph = (endIndex: number) => {
-    if (paragraphStart === null) return;
-    pushSpan(
-      {
-        type: "paragraph",
-        text: lines.slice(paragraphStart, endIndex + 1).join("\n").trim()
-      },
-      paragraphStart + 1,
-      Math.max(paragraphStart + 1, endIndex + 1),
-      lineStart(paragraphStart),
-      lineEnd(endIndex)
-    );
-    paragraphStart = null;
-  };
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const trimmed = lines[index].trim();
-
-    if (!trimmed) {
-      flushParagraph(index - 1);
-      continue;
-    }
-
-    const codeFence = trimmed.match(/^(`{3,})(\w+)?/);
-    if (codeFence) {
-      flushParagraph(index - 1);
-      const startIndex = index;
-      const fenceLength = codeFence[1].length;
-      const language = codeFence[2] ?? "";
-      const codeLines: string[] = [];
-      index += 1;
-      // Close only on a fence at least as long as the opener — matches
-      // parseMarkdownBlocks so a 4+-backtick block containing a ``` line stays one
-      // block and the spans keep the same block count.
-      const isClosingFence = (line: string) => {
-        const fence = line.trim();
-        return /^`+$/.test(fence) && fence.length >= fenceLength;
-      };
-      while (index < lines.length && !isClosingFence(lines[index])) {
-        codeLines.push(lines[index]);
-        index += 1;
-      }
-      pushSpan(
-        {
-          type: "code",
-          text: codeLines.join("\n"),
-          language
-        },
-        startIndex + 1,
-        Math.min(index + 1, lines.length),
-        lineStart(startIndex + 1),
-        codeLines.length > 0 ? lineEnd(index - 1) : lineStart(startIndex + 1)
-      );
-      continue;
-    }
-
-    const tableSeparator = (line: string) => {
-      const cells = line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
-      return cells.length >= 2 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
-    };
-    const tableRow = (line: string) =>
-      line.trim().includes("|") && line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").length >= 2;
-    if (tableRow(lines[index] ?? "") && tableSeparator(lines[index + 1] ?? "")) {
-      flushParagraph(index - 1);
-      const startIndex = index;
-      const tableLines = [lines[index], lines[index + 1]];
-      index += 2;
-      while (index < lines.length && lines[index].trim() && tableRow(lines[index])) {
-        tableLines.push(lines[index]);
-        index += 1;
-      }
-      index -= 1;
-      pushSpan(
-        {
-          type: "table",
-          text: tableLines.join("\n")
-        },
-        startIndex + 1,
-        index + 1,
-        lineStart(startIndex),
-        lineEnd(index)
-      );
-      continue;
-    }
-
-    // Mirror parseMarkdownBlocks: a standalone image line is its own (text-less)
-    // block. Without this it falls into the paragraph accumulator and, when it sits
-    // adjacent to a paragraph with no blank line between, the block counts diverge.
-    if (parseMarkdownImage(trimmed)) {
-      flushParagraph(index - 1);
-      pushSpan({ type: "image", text: trimmed }, index + 1, index + 1, lineStart(index), lineStart(index));
-      continue;
-    }
-
-    // Mirror parseMarkdownBlocks: a horizontal rule is its own (text-less) block, so
-    // it must flush the paragraph and emit a span or the block counts diverge.
-    if (isThematicBreak(trimmed)) {
-      flushParagraph(index - 1);
-      pushSpan({ type: "thematic-break", text: "" }, index + 1, index + 1, lineStart(index), lineStart(index));
-      continue;
-    }
-
-    const heading = trimmed.match(/^(#{1,6})\s+(.+)$/);
-    // Allow empty list items so the spans match parseMarkdownBlocks (which keeps
-    // a freshly-created "- " / "1." item as its own block); otherwise an empty
-    // item gets absorbed into an adjacent paragraph and the block counts diverge.
-    const ordered = trimmed.match(/^(\d+)\.(?:\s+(.*))?$/);
-    const unordered = trimmed.match(/^[-*](?:\s+(.*))?$/);
-    const quote = trimmed.match(/^>\s?(.+)$/);
-
-    if (heading || ordered || unordered || quote) {
-      flushParagraph(index - 1);
-      if (heading) {
-        const start = textOffset(index, heading[2]);
-        pushSpan({ type: "heading", level: heading[1].length, text: heading[2] }, index + 1, index + 1, start, start + heading[2].length);
-      } else if (ordered) {
-        const text = ordered[2] ?? "";
-        const start = text ? textOffset(index, text) : lineEnd(index);
-        pushSpan({ type: "ordered-list", marker: ordered[1], text }, index + 1, index + 1, start, start + text.length);
-      } else if (unordered) {
-        // Strip a `[ ]` / `[x]` task box so the span's text offset lands on the
-        // visible text, matching the stripped block.text parseMarkdownBlocks emits.
-        const itemText = unordered[1] ?? "";
-        const task = itemText.match(/^\[([ xX])\](?:\s+(.*))?$/);
-        const text = task ? task[2] ?? "" : itemText;
-        // Anchor from the whole item text plus the task prefix length (the box +
-        // spaces), so the offset lands on the visible text even when that text also
-        // appears inside the box — e.g. `- [x] x`, where searching for "x" alone
-        // would match the "x" in "[x]".
-        const prefixLength = task ? itemText.length - text.length : 0;
-        const start = text ? textOffset(index, itemText) + prefixLength : lineEnd(index);
-        pushSpan({ type: "unordered-list", text }, index + 1, index + 1, start, start + text.length);
-      } else if (quote) {
-        const start = textOffset(index, quote[1]);
-        pushSpan({ type: "quote", text: quote[1] }, index + 1, index + 1, start, start + quote[1].length);
-      }
-      continue;
-    }
-
-    if (paragraphStart === null) paragraphStart = index;
+  let line = 1;
+  function lineAt(position: number) {
+    while (cursor < position) if (markdown[cursor++] === "\n") line++;
+    return line;
   }
+  const spans = blocks.map((block, i) => {
+    const { start, end } = ranges[i];
+    const source = markdown.slice(start, end);
+    let textStart = start;
+    let textEnd = end;
+    if (block.type === "image" || block.type === "thematic-break") {
+      textEnd = start;
+    } else if (block.type === "code") {
+      const firstBreak = source.indexOf("\n");
+      textStart = firstBreak < 0 ? end : start + firstBreak + 1;
+      textEnd = sourceOffset(markdown, textStart, block.text.length);
+    } else if (block.type !== "table") {
+      textEnd = start + source.trimEnd().length;
+      textStart = block.type === "paragraph"
+        ? start + source.length - source.trimStart().length
+        : block.text ? textEnd - block.text.length : end;
+      if (!block.text) textEnd = textStart;
+    }
+    return { id: block.id, startLine: lineAt(start), endLine: lineAt(end), sourceStart: start, sourceEnd: end, textStart, textEnd };
+  });
+  cached = { markdown, blocks, spans };
+  return cached;
+}
 
-  flushParagraph(lines.length - 1);
-  return spans;
+export function sourceOffset(markdown: string, start: number, offset: number) {
+  let index = start;
+  for (let n = 0; n < offset && index < markdown.length; n++, index++) {
+    if (markdown[index] === "\r" && markdown[index + 1] === "\n") index++;
+  }
+  return index;
+}
+
+export function blockOffset(markdown: string, start: number, end: number) {
+  return markdown.slice(start, Math.max(start, end)).replace(/\r\n/g, "\n").length;
 }
 
 export function renderedMarkdownSnippet(markdown: string) {

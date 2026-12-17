@@ -1,4 +1,3 @@
-import { parseMarkdownBlocks, serializeMarkdownBlocks } from "./document.ts";
 import {
   clamp,
   comparableText,
@@ -25,61 +24,67 @@ export function buildSelectionFromMarkdownRange(markdown: string, startIndex: nu
   };
 }
 
+function contextScore(markdown: string, draft: SelectionDraft, start: number, end: number) {
+  const before = comparableText(markdown.slice(Math.max(0, start - 160), start));
+  const after = comparableText(markdown.slice(end, end + 160));
+  const { prefix = "", suffix = "" } = draft;
+  let left = 0, right = 0;
+  while (left < prefix.length && before.at(-left - 1) === prefix.at(-left - 1)) left++;
+  while (right < suffix.length && after[right] === suffix[right]) right++;
+  return left + right;
+}
+
 export function resolveSelectionDraftRange(markdown: string, draft: SelectionDraft) {
   const exact = comparableText(draft.exact);
-
-  if (draft.kind === "markdown-range") {
-    const start = clamp(draft.start, 0, markdown.length);
-    const end = clamp(draft.end, start, markdown.length);
-    const selected = comparableText(renderedMarkdownSnippet(markdown.slice(start, end)));
-    if (selected && (selected === exact || selected.includes(exact))) {
-      return { start, end };
-    }
+  if (!exact) return null;
+  const start = clamp(draft.start, 0, markdown.length);
+  const end = clamp(draft.end, start, markdown.length);
+  const selected = markdown.slice(start, end);
+  const atOriginal = draft.kind === "markdown-range" && comparableText(renderedMarkdownSnippet(selected)) === exact;
+  if (atOriginal && (start === 0 && end === markdown.length ||
+      (draft.prefix || draft.suffix) && contextScore(markdown, draft, start, end) === (draft.prefix ?? "").length + (draft.suffix ?? "").length)) {
+    return { start, end };
   }
-
-  const directIndex = markdown.indexOf(draft.exact);
-  if (directIndex >= 0) {
-    return { start: directIndex, end: directIndex + draft.exact.length };
+  const pattern = exact.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
+  let best = null;
+  let score = -1;
+  let tied = false;
+  for (const match of markdown.matchAll(new RegExp(pattern, "g"))) {
+    const from = match.index;
+    const to = from + match[0].length;
+    const points = contextScore(markdown, draft, from, to);
+    if (points > score) {
+      best = { start: from, end: to };
+      score = points;
+      tied = false;
+    } else if (points === score) tied = true;
   }
-
-  const pattern = draft.exact
-    .trim()
-    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/\s+/g, "\\s+");
-  if (!pattern) return null;
-
-  const match = markdown.match(new RegExp(pattern));
-  if (!match || match.index === undefined) return null;
-  return { start: match.index, end: match.index + match[0].length };
+  if (tied) return null;
+  if (atOriginal && (!best || (best.start >= start && best.end <= end))) return { start, end };
+  return best;
 }
 
 export function deleteSelectionDraftFromMarkdown(markdown: string, draft: SelectionDraft) {
   if (draft.kind !== "markdown-range") return null;
-
   const range = resolveSelectionDraftRange(markdown, draft);
   if (!range || range.end <= range.start) return null;
-
-  const blocks = parseMarkdownBlocks(markdown);
   const spans = getMarkdownBlockLineSpans(markdown);
-  let changed = false;
-
-  const nextBlocks = blocks.flatMap((block) => {
-    const span = spans.find((item) => item.id === block.id);
-    if (!span || range.end <= span.textStart || range.start >= span.textEnd) return [block];
-
-    const start = clamp(range.start - span.textStart, 0, block.text.length);
-    const end = clamp(range.end - span.textStart, start, block.text.length);
-    if (end <= start) return [block];
-
-    changed = true;
-    const selectedEntireBlock = start === 0 && end >= block.text.length;
-    if (selectedEntireBlock) return [];
-
-    const text = `${block.text.slice(0, start)}${block.text.slice(end)}`;
-    return text.trim() ? [{ ...block, text }] : [];
-  });
-
-  if (!changed) return null;
-  const nextMarkdown = serializeMarkdownBlocks(nextBlocks);
-  return nextMarkdown === markdown ? null : nextMarkdown;
+  let { start, end } = range;
+  const first = spans.findIndex(span => span.textEnd > start);
+  if (first < 0) return null;
+  let last = first;
+  while (last + 1 < spans.length && spans[last + 1].textStart < end) last++;
+  // Expand only completely selected blocks to include their Markdown
+  // delimiters. A neighbouring code fence can end well after its last word.
+  const wholeFirst = start <= spans[first].textStart && end >= spans[first].textEnd;
+  const wholeLast = start <= spans[last].textStart && end >= spans[last].textEnd;
+  if (wholeFirst) start = spans[first].sourceStart;
+  if (wholeLast) end = spans[last].sourceEnd;
+  if (wholeFirst && wholeLast) {
+    if (last + 1 < spans.length) end = spans[last + 1].sourceStart;
+    else if (first > 0) start = spans[first - 1].sourceEnd;
+  } else if (end >= spans[last].textEnd) {
+    while (start > spans[first].textStart && /[ \t]/.test(markdown[start - 1])) start--;
+  }
+  return markdown.slice(0, start) + markdown.slice(end);
 }

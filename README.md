@@ -197,11 +197,13 @@ skribe export ~/draft.md --out clean.md  # ~/draft.md -> clean.md
 
 ## Saving and recovery
 
-Skribe saves after a short pause. Press Ctrl+S or Cmd+S to save immediately. Wait for **Saved** before switching files or closing the tab. If saving fails, keep the tab open, export the Markdown and retry the save. A reconnect also retries a pending save.
+Skribe saves after a short pause. Each autosave updates the file on disk. The revision list groups consecutive text autosaves for up to 30 seconds. Press Ctrl+S or Cmd+S to save immediately. Wait for **Saved** before switching files or closing the tab. If saving fails, keep the tab open, export the Markdown and retry the save. Skribe retries temporary failures automatically and on reconnect. You can also click **Error** to retry.
 
-While you edit, Skribe keeps a temporary plain-text Markdown copy in your browser’s local storage, keyed by file path and tab. A successful save clears that tab’s copy. If the app closes before saving, reopen the file in the same browser profile at the same address and port. When a copy differs from the opened file, you can preview it, download a separate copy or restore it as a new revision. **Later** keeps it for the next opening. **Discard** deletes the browser copy. Comments, chat and settings are outside this recovery copy.
+While you edit, Skribe keeps a temporary Markdown copy in your browser’s local storage, keyed by file path and tab. It records the first edit immediately, then stores changes to the edited passage. A successful save clears that tab’s copy. If the app closes before saving, reopen the file in the same browser profile at the same address and port. When a copy differs from the opened file, you can preview it, download a separate copy or restore it as a new revision. If there are multiple copies, the newest appears first. **Later** keeps it for the next opening. **Discard** deletes the browser copy. Comments, chat and settings are outside this recovery copy.
 
-If another editor changes the file, Skribe checks its contents before replacing it. On a conflict, export your work and reload to see the file on disk. Compare both versions before restoring. Browser storage can be unavailable, full or cleared, and an abrupt shutdown can interrupt a write. Keep independent backups for important work.
+Undo and redo affect your writing. They leave chat and review history intact. Declining a pending suggestion leaves your writing alone. If a proposed change overlaps your edits, Skribe leaves the decision open so you can review the passage.
+
+Skribe watches for external changes and checks the file again before replacing it. Loading another writer’s changes clears your local undo history. On a conflict, export your work and reload to see the file on disk. Compare both versions before restoring. Browser storage can be unavailable, full or cleared, and an abrupt shutdown can interrupt a write. Keep independent backups for important work.
 
 ## Opening Multiple Documents
 
@@ -475,7 +477,10 @@ Validation:
 npm test
 npm run typecheck
 npm run build
+npm run test:e2e
 ```
+
+With Chromium installed, run `node scripts/bench-editor.mjs 2000 100` after building to measure typing, Backspace and Enter in 2,000 paragraphs with 100 comments. The benchmark checks the final Markdown on disk. Use the same machine and browser for comparisons. The timings measure browser commands and exclude the wait for the next paint.
 
 ## Project Status
 

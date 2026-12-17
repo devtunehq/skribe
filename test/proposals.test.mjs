@@ -177,3 +177,17 @@ test("inline proposal anchors a duplicated source block to the nearest occurrenc
   assert.equal(anchorIndex, 3);
   assert.equal(blocks[anchorIndex].text.trim(), "Repeated.");
 });
+
+test("proposal decisions never revert large manual edits and refuse conflicting changes", () => {
+  const lines = Array.from({ length: 60 }, (_, i) => `Line ${i}\n`);
+  const proposal = makeProposal({
+    originalMarkdown: lines.join(""),
+    replacementMarkdown: "Agent line\n" + lines.slice(1).join("")
+  });
+  const [change] = getProposalChangeBlocks(buildProposalDiff(proposal));
+  const manual = lines.map((line, i) => (i > 0 && i <= 21 ? `Manual ${i}\n` : line)).join("");
+  assert.equal(applyProposalDecisionTransitions(manual, proposal, { [change.key]: "rejected" }), manual);
+  const accept = { [change.key]: "accepted" };
+  assert.equal(applyProposalDecisionTransitions(manual, proposal, accept), manual.replace("Line 0", "Agent line"));
+  assert.equal(applyProposalDecisionTransitions(manual.replace("Line 0", "My line"), proposal, accept), null);
+});

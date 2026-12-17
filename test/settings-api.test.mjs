@@ -595,3 +595,152 @@ test("checkpoints and stale saves preserve edits made by another program", async
     await server.stop();
   }
 });
+
+test("failed draft rename never publishes the failed text, advances history or poisons retries", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "skribe-rename-"));
+  const fault = join(dir, "fault.mjs");
+  await writeFile(
+    fault,
+    `
+    import fs from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    const rename = fs.rename;
+    let fail = true;
+    fs.rename = async (from, to) => {
+      if (fail && to.endsWith("/draft.md") && (await fs.readFile(from,"utf8")) === "Pending\\n") {
+        fail = false;
+        throw Object.assign(new Error("disk full"), {code:"ENOSPC"});
+      }
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+  `
+  );
+  const server = await startServer({ env: { NODE_OPTIONS: "--import=" + fault } });
+  try {
+    const get = async (path = "/api/document") => (await jsonRequest(server.baseUrl, path)).payload;
+    const initial = await get(),
+      history = await get("/api/revisions");
+    const save = () =>
+      jsonRequest(server.baseUrl, "/api/document", {
+        method: "PUT",
+        body: JSON.stringify({
+          documentId: initial.id,
+          baseUpdatedAt: initial.review.updatedAt,
+          markdown: "Pending\n",
+          review: initial.review
+        })
+      });
+    assert.equal((await save()).response.status, 500);
+    assert.equal((await get()).markdown, initial.markdown);
+    assert.equal(await readFile(initial.fileInfo.markdownPath, "utf8"), initial.markdown);
+    assert.deepEqual(await get("/api/revisions"), history);
+    assert.equal((await save()).response.status, 200);
+    assert.equal(await readFile(initial.fileInfo.markdownPath, "utf8"), "Pending\n");
+    for (const [path, data] of [
+      ["/api/revisions/restore", { revisionId: history.currentRevisionId }],
+      ["/api/agent/message", { document: initial }]
+    ]) {
+      const stale = await jsonRequest(server.baseUrl, path, {
+        method: "POST",
+        body: JSON.stringify({ ...data, baseUpdatedAt: initial.review.updatedAt })
+      });
+      assert.equal(stale.response.status, 409);
+      assert.equal(await readFile(initial.fileInfo.markdownPath, "utf8"), "Pending\n");
+    }
+  } finally {
+    await server.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("coalesced autosaves keep the newest snapshot, reject stale writers and replay a lost response", async () => {
+  const server = await startServer();
+  try {
+    const get = async (path) => (await jsonRequest(server.baseUrl, path)).payload;
+    const original = await get("/api/document");
+    const save = (base, markdown) =>
+      jsonRequest(server.baseUrl, "/api/document", {
+        method: "PUT",
+        body: JSON.stringify({
+          documentId: original.id,
+          baseMarkdownVersion: base.markdownVersion,
+          autosave: true,
+          markdown
+        })
+      });
+    const first = (await save(original, "First\n")).payload;
+    const second = (await save(first, "Second\n")).payload;
+    assert.equal((await save(first, "Second\n")).response.status, 200);
+    assert.equal((await save(original, "First\n")).response.status, 409);
+    const history = await get("/api/revisions");
+    assert.equal(history.revisions.length, 2);
+    assert.equal(history.revisions[0].hash, second.markdownVersion);
+    const path = join(original.fileInfo.docDir, "snapshots", history.currentRevisionId + ".md");
+    assert.equal(await readFile(path, "utf8"), "Second\n");
+    const restore = await jsonRequest(server.baseUrl, "/api/revisions/restore", {
+      method: "POST",
+      body: JSON.stringify({
+        documentId: original.id,
+        baseUpdatedAt: second.review.updatedAt,
+        baseMarkdownVersion: second.markdownVersion,
+        revisionId: history.revisions[1].id
+      })
+    });
+    assert.equal(restore.response.status, 200);
+    assert.equal(await readFile(original.fileInfo.markdownPath, "utf8"), original.markdown);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("restart completes a draft and review interrupted between the two renames", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "skribe-restart-"));
+  const fault = join(dir, "crash.mjs");
+  await writeFile(
+    fault,
+    `
+    import fs from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    const rename = fs.rename;
+    fs.rename = async (from, to) => {
+      if (to.endsWith("/review.json") && (await fs.readFile(from,"utf8")).includes("edited title")) process.exit(78);
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+  `
+  );
+  const env = { SKRIBE_DATA_DIR: join(dir, "data"), SKRIBE_CONFIG_DIR: join(dir, "config") };
+  const server = await startServer({ env: { ...env, NODE_OPTIONS: "--import=" + fault } });
+  try {
+    const { payload: base } = await jsonRequest(server.baseUrl, "/api/document");
+    const exit = once(server.child, "exit");
+    await assert.rejects(
+      jsonRequest(server.baseUrl, "/api/document", {
+        method: "PUT",
+        body: JSON.stringify({
+          documentId: base.id,
+          baseUpdatedAt: base.review.updatedAt,
+          markdown: "After crash\n",
+          review: { ...base.review, title: "edited title" }
+        })
+      })
+    );
+    assert.equal((await exit)[0], 78);
+    const restarted = await startServer({ env });
+    try {
+      const { payload: restored } = await jsonRequest(restarted.baseUrl, "/api/document");
+      assert.equal(restored.markdown, "After crash\n");
+      assert.equal(restored.review.title, "edited title");
+      assert.equal(existsSync(join(restored.fileInfo.docDir, "pending-save.json")), false);
+      const history = (await jsonRequest(restarted.baseUrl, "/api/revisions")).payload;
+      assert.equal(history.revisions[0].hash, restored.markdownVersion);
+      assert.equal(history.revisions.length, 2);
+    } finally {
+      await restarted.stop();
+    }
+  } finally {
+    await server.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

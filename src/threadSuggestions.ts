@@ -1,8 +1,8 @@
-import { applySuggestion, parseMarkdownBlocks, serializeMarkdownBlocks } from "./document.ts";
+import { resolveSelectionDraftRange } from "./selection.ts";
+import { parseMarkdownBlocks, serializeMarkdownBlocks } from "./document.ts";
 import {
   characterIndexForLine,
   clamp,
-  comparableText,
   getMarkdownBlockLineSpans,
   renderedMarkdownSnippet
 } from "./markdownRanges.ts";
@@ -121,24 +121,6 @@ function isSafeFuzzySuggestionMatch(match: ReturnType<typeof scoreFuzzyText>) {
   return match.overlap >= 2 && match.sharedDistinctive && match.score >= 0.35;
 }
 
-function rangeMatchesThreadSuggestion(currentMarkdown: string, thread: ReviewThread, suggestion: Suggestion) {
-  const currentCandidates: string[] = [];
-  for (const candidate of [comparableText(currentMarkdown), comparableText(renderedMarkdownSnippet(currentMarkdown))]) {
-    if (candidate) currentCandidates.push(candidate);
-  }
-
-  const targetCandidates: string[] = [];
-  for (const target of [suggestion.original, thread.anchor.exact]) {
-    const comparable = comparableText(target);
-    if (comparable) targetCandidates.push(comparable);
-  }
-
-  return (
-    targetCandidates.some((target) => currentCandidates.includes(target)) ||
-    isSafeFuzzySuggestionMatch(bestSuggestionTextScore(currentMarkdown, thread, suggestion))
-  );
-}
-
 function lineStartIndex(markdown: string, lineNumber: number) {
   return characterIndexForLine(markdown, lineNumber);
 }
@@ -167,6 +149,7 @@ function findFuzzySuggestionWindow(markdown: string, thread: ReviewThread, sugge
   const windowLengths = Array.from(windowLengthSet).sort((a, b) => a - b);
   const spansById = new Map(spans.map((span) => [span.id, span]));
 
+  let ambiguous = false;
   let best:
     | {
         start: number;
@@ -190,41 +173,36 @@ function findFuzzySuggestionWindow(markdown: string, thread: ReviewThread, sugge
 
       const start = lineStartIndex(markdown, startSpan.startLine);
       const end = lineStartIndex(markdown, endSpan.endLine + 1);
+      if (best && (end <= best.start || start >= best.end) && Math.abs(score.score - best.score.score) <= 0.02) {
+        ambiguous = true;
+      }
       if (
         !best ||
         score.score > best.score.score + 0.02 ||
         (Math.abs(score.score - best.score.score) <= 0.02 &&
           (length < best.blockCount || (length === best.blockCount && score.overlap > best.score.overlap)))
       ) {
+        if (best && score.score > best.score.score + 0.02) ambiguous = false;
         best = { start, end, blockCount: length, score };
       }
     }
   }
 
-  return best;
+  return ambiguous ? null : best;
 }
 
 export function applyThreadSuggestionToMarkdown(markdown: string, thread: ReviewThread, suggestion: Suggestion) {
   const replacement = suggestion.replacement;
-  if (!replacement.trim() || markdown.includes(replacement)) return markdown;
+  if (!replacement.trim()) return markdown;
 
-  if (thread.anchor.kind === "markdown-range") {
-    const start = clamp(thread.anchor.start, 0, markdown.length);
-    const end = clamp(thread.anchor.end, start, markdown.length);
-    const currentMarkdown = markdown.slice(start, end);
-
-    if (currentMarkdown && rangeMatchesThreadSuggestion(currentMarkdown, thread, suggestion)) {
-      return `${markdown.slice(0, start)}${replacement}${markdown.slice(end)}`;
-    }
+  const range = resolveSelectionDraftRange(markdown, thread.anchor);
+  if (range) {
+    const text = markdown.includes("\r\n") ? replacement.replace(/\r?\n/g, "\r\n") : replacement;
+    return markdown.slice(0, range.start) + text + markdown.slice(range.end);
   }
-
-  const exactCandidates = new Set<string>();
-  if (suggestion.original) exactCandidates.add(suggestion.original);
-  if (thread.anchor.exact) exactCandidates.add(thread.anchor.exact);
-  for (const candidate of exactCandidates) {
-    const nextMarkdown = applySuggestion(markdown, candidate, replacement);
-    if (nextMarkdown !== markdown) return nextMarkdown;
-  }
+  // Legacy anchors without a source range can use the old passage matcher
+  // only when there is no literal candidate. Never guess among duplicates.
+  if (thread.anchor.kind === "markdown-range" || markdown.includes(thread.anchor.exact) || markdown.includes(replacement)) return markdown;
 
   const fuzzyWindow = findFuzzySuggestionWindow(markdown, thread, suggestion);
   if (fuzzyWindow) {

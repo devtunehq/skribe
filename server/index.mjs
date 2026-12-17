@@ -2,9 +2,9 @@ import { createServer } from "node:http";
 import { execFile, spawn } from "node:child_process";
 import { stdin as input, stdout as output } from "node:process";
 import { createInterface } from "node:readline/promises";
-import { createHash } from "node:crypto";
-import { createReadStream, existsSync } from "node:fs";
-import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, existsSync, watch } from "node:fs";
+import { cp, open, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, extname, join, normalize, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -160,6 +160,9 @@ function serialWriter() {
 const writeDocument = serialWriter();
 const writeCheckpoint = serialWriter();
 let checkpointTimer = null;
+let rollingAutosave = null;
+let closeDraftWatcher = () => {};
+let lastRegistrySave = 0;
 let documentMemory = null;
 // The browser's version does not cover changes made outside this process.
 let diskMarkdown = null;
@@ -246,10 +249,6 @@ async function offerToCreateExternalDocument() {
 }
 
 async function ensureDocumentFiles() {
-  await mkdir(activeDocument.docDir, { recursive: true });
-  await mkdir(activeDocument.snapshotsDir, { recursive: true });
-  await mkdir(activeDocument.assetsDir, { recursive: true });
-
   if (!existsSync(activeDocument.markdownPath)) {
     if (activeDocument.source === "external") {
       const shouldCreate = await offerToCreateExternalDocument();
@@ -268,6 +267,10 @@ async function ensureDocumentFiles() {
           : defaultMarkdown;
     await writeFile(activeDocument.markdownPath, markdown, "utf8");
   }
+
+  await mkdir(activeDocument.docDir, { recursive: true });
+  await mkdir(activeDocument.snapshotsDir, { recursive: true });
+  await mkdir(activeDocument.assetsDir, { recursive: true });
 
   if (!existsSync(activeDocument.reviewPath)) {
     const markdown = await readFile(activeDocument.markdownPath, "utf8");
@@ -1665,6 +1668,7 @@ async function loadDocumentIntoMemory() {
   await ensureAppStorage();
   settingsMemory = normalizeAppSettings(await readJson(settingsPath, defaultSettings));
   await ensureDocumentFiles();
+  await recoverPendingCommit();
   const [markdown, review, agentSession, draftStat, reviewStat] = await Promise.all([
     readFile(activeDocument.markdownPath, "utf8"),
     readJson(activeDocument.reviewPath, defaultReview),
@@ -1693,6 +1697,7 @@ async function loadDocumentIntoMemory() {
 
   diskMarkdown = markdown;
   documentMemory = {
+    markdownVersion: hashMarkdown(markdown),
     id: activeDocument.id,
     markdown,
     review: normalizeReview(review),
@@ -1716,6 +1721,8 @@ async function loadDocumentIntoMemory() {
 
   await ensureRevisionHistory(markdown, documentMemory.review.title);
   await touchDocumentRegistry();
+  lastRegistrySave = 0;
+  watchDraft();
 
   return documentMemory;
 }
@@ -1830,6 +1837,7 @@ async function writeRevisionState(state) {
 }
 
 async function setCurrentRevisionId(revisionId) {
+  rollingAutosave = null;
   const state = await readRevisionState();
   if (!state.revisions.some((revision) => revision.id === revisionId)) return state;
   const nextState = {
@@ -1840,7 +1848,7 @@ async function setCurrentRevisionId(revisionId) {
   return nextState;
 }
 
-async function createRevision(markdown, { reason = "Saved draft", parentId = null, title = null } = {}) {
+async function createRevision(markdown, { reason = "Saved draft", parentId, title = null, autosave = false } = {}) {
   const state = await readRevisionState();
   const current = state.revisions.find((revision) => revision.id === state.currentRevisionId) ?? null;
   const hash = hashMarkdown(markdown);
@@ -1849,12 +1857,21 @@ async function createRevision(markdown, { reason = "Saved draft", parentId = nul
     return { state, revision: current, created: false };
   }
 
+  // Only the active autosave slot is mutable. A restore, explicit save or
+  // process restart seals it. Its snapshot always matches the latest save.
+  if (autosave && current && current.id === rollingAutosave && Date.now() - Date.parse(current.createdAt) < 30_000) {
+    const revision = { ...current, hash, words: countWords(markdown), title: title || titleFromMarkdown(markdown) };
+    const nextState = { ...state, revisions: state.revisions.map(item => item.id === current.id ? revision : item) };
+    await atomicWrite(revisionFilePath(current.id), markdown);
+    await writeRevisionState(nextState);
+    return { state: nextState, revision, created: false };
+  }
   const createdAt = nowIso();
   const revision = {
     id: makeId("rev"),
-    parentId,
+    parentId: parentId === undefined ? state.currentRevisionId : parentId,
     createdAt,
-    reason,
+    reason: autosave ? "Autosave" : reason,
     title: title || titleFromMarkdown(markdown),
     words: countWords(markdown),
     hash
@@ -1869,6 +1886,7 @@ async function createRevision(markdown, { reason = "Saved draft", parentId = nul
     revisions: [...state.revisions, revision].slice(-100)
   };
   await writeRevisionState(nextState);
+  rollingAutosave = autosave ? revision.id : null;
   return { state: nextState, revision, created: true };
 }
 
@@ -1938,12 +1956,6 @@ function nowIso() {
 
 function makeId(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function isOlderTimestamp(candidate, current) {
-  const candidateTime = Date.parse(candidate || "");
-  const currentTime = Date.parse(current || "");
-  return Number.isFinite(candidateTime) && Number.isFinite(currentTime) && candidateTime < currentTime;
 }
 
 function formatDuration(ms) {
@@ -2432,13 +2444,15 @@ function getDocument() {
   return documentMemory;
 }
 
-function setDocument(next, reason = "document:update") {
+function setDocument(next, reason = "document:update", persisted = false) {
   documentMemory = {
     ...next,
+    markdownVersion: next.markdown === diskMarkdown && next.markdown === documentMemory?.markdown
+      ? documentMemory.markdownVersion : hashMarkdown(next.markdown),
     review: normalizeReview(next.review),
-    agentSession: normalizeAgentSession({ ...next.agentSession, updatedAt: nowIso() })
+    agentSession: next.agentSession
   };
-  scheduleCheckpoint();
+  if (!persisted) scheduleCheckpoint();
   broadcast("document", documentMemory);
   appendEvent({ type: reason, at: nowIso() }).catch(() => undefined);
   return documentMemory;
@@ -2475,6 +2489,36 @@ function nextVersion(previous) {
   return new Date(Math.max(Date.now(), (Date.parse(previous) || 0) + 1)).toISOString();
 }
 
+// Watch the directory because editors often replace the file by rename.
+// The final pre-rename comparison remains authoritative on filesystems
+// that cannot deliver events. Never follow an event across a CLI handoff.
+function watchDraft() {
+  closeDraftWatcher();
+  const target = activeDocument;
+  const name = basename(target.markdownPath);
+  let timer;
+  try {
+    const watcher = watch(dirname(target.markdownPath), { persistent: false }, (_, filename) => {
+      if (filename && filename !== name) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        void writeDocument(async () => {
+          if (target !== activeDocument) return;
+          await writeCheckpoint(recoverPendingCommit);
+          await writeCheckpoint(refreshDiskDraft);
+        }).catch(error => console.error("Could not refresh draft", error));
+      }, 250);
+    });
+    watcher.on("error", () => watcher.close());
+    closeDraftWatcher = () => {
+      clearTimeout(timer);
+      watcher.close();
+    };
+  } catch {
+    // Opening, reconnecting and saving also check the disk directly.
+  }
+}
+
 // Run inside the document queue. Refresh on reconnect so a rejected save
 // can be resolved by reloading without restarting the local server.
 async function refreshDiskDraft() {
@@ -2485,55 +2529,121 @@ async function refreshDiskDraft() {
   diskMarkdown = markdown;
   setDocument({
     ...current,
+    lastSaveId: undefined,
     markdown,
     review: { ...current.review, updatedAt: nextVersion(current.review.updatedAt) }
   }, "document:external-change");
 }
 
-async function persistDraft(target, markdown) {
-  // Session updates and file handoffs must never rewrite an unchanged draft.
-  if (markdown === diskMarkdown) return;
-  const tmp = `${target.markdownPath}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    await writeFile(tmp, markdown, "utf8");
-    if (target !== activeDocument || await readDiskDraft() !== diskMarkdown) throw new DraftChanged();
-    await rename(tmp, target.markdownPath);
-    diskMarkdown = markdown;
-  } finally {
-    await rm(tmp, { force: true });
+// The Markdown file is the commit point. If a process dies after its rename,
+// replay the associated review and revision only for that exact file content.
+function pendingPath() {
+  return join(activeDocument.docDir, "pending-save.json");
+}
+
+async function finishCommit(markdown, transaction) {
+  const { review, revisionId, autosave, title } = transaction;
+  if (review) await atomicWrite(activeDocument.reviewPath, JSON.stringify(review, null, 2));
+  const history = revisionId
+    ? await setCurrentRevisionId(revisionId)
+    : (await createRevision(markdown, { title, autosave })).state;
+  await rm(pendingPath(), { force: true });
+  return history;
+}
+
+async function recoverPendingCommit() {
+  if (!existsSync(pendingPath())) return;
+  const transaction = JSON.parse(await readFile(pendingPath(), "utf8"));
+  const markdown = await readDiskDraft();
+  if (markdown !== null && hashMarkdown(markdown) === transaction.hash) {
+    await finishCommit(markdown, transaction);
+    if (documentMemory) {
+      diskMarkdown = markdown;
+      setDocument({
+        ...getDocument(), markdown,
+        review: transaction.review ?? { ...getDocument().review, updatedAt: nextVersion(getDocument().review.updatedAt) }
+      }, "document:recovered", true);
+    }
+  } else {
+    // A failed rename, or an external edit, must never replay stale text.
+    await rm(pendingPath(), { force: true });
   }
 }
 
-async function persistCheckpoint() {
-  if (!documentMemory) return;
-  const snapshot = documentMemory;
-  const target = activeDocument;
-  await mkdir(target.docDir, { recursive: true });
-  await mkdir(dirname(target.markdownPath), { recursive: true });
-  await persistDraft(target, snapshot.markdown);
-  await Promise.all([
-    atomicWrite(target.reviewPath, JSON.stringify(snapshot.review, null, 2)),
-    atomicWrite(target.sessionPath, JSON.stringify(snapshot.agentSession, null, 2))
-  ]);
-  const [draftStat, reviewStat] = await Promise.all([stat(target.markdownPath), stat(target.reviewPath)]);
-  // An agent may have published a newer state while the files were being
-  // written. The next scheduled checkpoint owns that state.
-  if (documentMemory !== snapshot || target !== activeDocument) return;
-  documentMemory = {
-    ...snapshot,
-    fileInfo: {
-      ...snapshot.fileInfo,
-      draftUpdatedAt: draftStat.mtime.toISOString(),
-      reviewUpdatedAt: reviewStat.mtime.toISOString()
+async function commitDocument(next, reason, { revisionId, autosave = false, reviewChanged = true } = {}) {
+  return writeCheckpoint(async () => {
+    const target = activeDocument;
+    const { markdown, review } = next;
+    let history;
+    const changed = markdown !== diskMarkdown;
+    const checkDisk = async () => {
+      if (target !== activeDocument || await readDiskDraft() !== diskMarkdown) throw new DraftChanged();
+    };
+    if (changed) {
+      const transaction = { hash: hashMarkdown(markdown), review: reviewChanged ? review : null, title: review.title, revisionId, autosave };
+      await atomicWrite(pendingPath(), JSON.stringify(transaction));
+      await atomicWrite(target.markdownPath, markdown, checkDisk);
+      history = await finishCommit(markdown, transaction);
+      diskMarkdown = markdown;
+    } else {
+      await checkDisk();
+      if (reviewChanged) await atomicWrite(target.reviewPath, JSON.stringify(review, null, 2));
+      if (revisionId) await setCurrentRevisionId(revisionId);
     }
-  };
-  await touchDocumentRegistry({ saved: true });
+    const [draftStat, reviewStat] = await Promise.all([stat(target.markdownPath), stat(target.reviewPath)]);
+    setDocument({
+      ...next,
+      fileInfo: {
+        ...next.fileInfo,
+        draftUpdatedAt: draftStat.mtime.toISOString(),
+        reviewUpdatedAt: reviewStat.mtime.toISOString()
+      }
+    }, reason, true);
+    if (!autosave || Date.now() - lastRegistrySave >= 30_000) {
+      try {
+        await touchDocumentRegistry({ saved: true });
+        lastRegistrySave = Date.now();
+      } catch (error) {
+        console.error("Recent file update failed", error);
+      }
+    }
+    return history;
+  });
 }
 
-async function atomicWrite(path, content) {
-  const tmpPath = `${path}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tmpPath, content, "utf8");
-  await rename(tmpPath, path);
+// Background session checkpoints must never write a draft or roll a
+// partially committed review back to an older in-memory snapshot.
+async function persistCheckpoint() {
+  if (!documentMemory) return;
+  await recoverPendingCommit();
+  const snapshot = documentMemory;
+  const target = activeDocument;
+  await atomicWrite(target.reviewPath, JSON.stringify(snapshot.review, null, 2));
+  await atomicWrite(target.sessionPath, JSON.stringify(snapshot.agentSession, null, 2));
+}
+
+async function atomicWrite(path, content, beforeRename) {
+  // Keep the temporary name independent of the user's filename length.
+  const dir = dirname(path);
+  const tmp = join(dir, `.skribe-${randomUUID()}.tmp`);
+  try {
+    const file = await open(tmp, "wx", 0o600);
+    try {
+      await file.writeFile(content, "utf8");
+      if (beforeRename) await file.chmod((await stat(path)).mode & 0o777);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await beforeRename?.();
+    await rename(tmp, path);
+    if (process.platform !== "win32") {
+      const directory = await open(dir, "r");
+      try { await directory.sync(); } finally { await directory.close(); }
+    }
+  } finally {
+    await rm(tmp, { force: true });
+  }
 }
 
 async function appendEvent(event) {
@@ -2569,7 +2679,7 @@ async function parseBody(req) {
 }
 
 function sendJson(res, status, payload) {
-  const body = JSON.stringify(payload, null, 2);
+  const body = JSON.stringify(payload);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store"
@@ -2686,6 +2796,8 @@ function streamEvents(req, res) {
 
 const documentWrites = new Set([
   "PUT /api/document",
+  "PUT /api/settings",
+  "PUT /api/agent/config",
   "POST /api/documents/open",
   "POST /api/revisions/restore",
   "POST /api/agent/message",
@@ -2694,9 +2806,10 @@ const documentWrites = new Set([
 
 async function handleApi(req, res) {
   const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
-  if (req.method === "GET" && (url.pathname === "/api/document" || url.pathname === "/api/events")) {
+  if (req.method === "GET" && ["/api/document", "/api/events", "/api/revisions"].includes(url.pathname)) {
     return writeDocument(async () => {
-      await writeCheckpoint(refreshDiskDraft);
+      await writeCheckpoint(recoverPendingCommit);
+      if (url.pathname !== "/api/revisions") await writeCheckpoint(refreshDiskDraft);
       return routeApi(req, res, url);
     });
   }
@@ -2705,6 +2818,7 @@ async function handleApi(req, res) {
   // Buffer first so a slow sender doesn't stall other document writes.
   const body = await parseBody(req);
   return writeDocument(async () => {
+    await writeCheckpoint(recoverPendingCommit);
     // A delayed save must never write through to a different file opened
     // via the CLI. Older clients don't send a document id.
     const id = body.document?.id ?? body.documentId;
@@ -2712,9 +2826,10 @@ async function handleApi(req, res) {
       sendJson(res, 409, { error: "The active document changed" });
       return true;
     }
-    if (req.method === "PUT" || url.pathname === "/api/revisions/restore" || body.document) {
+    if (url.pathname === "/api/document" || url.pathname === "/api/revisions/restore" || body.document) {
       if (await readDiskDraft() !== diskMarkdown) throw new DraftChanged();
     }
+    if (url.pathname === "/api/agent/message" && !body.document) await writeCheckpoint(refreshDiskDraft);
     return routeApi(req, res, url, body);
   });
 }
@@ -2733,7 +2848,7 @@ async function routeApi(req, res, url, documentBody) {
   }
 
   if (req.method === "PUT" && url.pathname === "/api/settings") {
-    const body = await parseBody(req);
+    const body = documentBody;
     const requestedSettings = normalizeAppSettings({
       ...getSettings(),
       ...(body.settings && typeof body.settings === "object" ? body.settings : body)
@@ -2851,7 +2966,7 @@ async function routeApi(req, res, url, documentBody) {
       return true;
     }
 
-    const body = await parseBody(req);
+    const body = documentBody;
     const configuredRuntime = normalizeConfiguredRuntime(body.runtime);
     const configuredModel = normalizeConfiguredModel(body.model);
     const configuredEffort = normalizeConfiguredEffort(body.effort);
@@ -2908,54 +3023,39 @@ async function routeApi(req, res, url, documentBody) {
       return true;
     }
     const markdown = body.markdown;
-    const review = body.review && typeof body.review === "object" ? body.review : defaultReview;
-    const previousMarkdown = getDocument().markdown;
-    const currentUpdatedAt = getDocument().review?.updatedAt;
-    const updatedAt = nextVersion(currentUpdatedAt);
-    const incomingUpdatedAt = review.updatedAt;
-
-    // Compare the version the editor actually saw. A local keystroke made
-    // later than a concurrent edit is not proof it includes that edit.
-    if (body.baseUpdatedAt !== undefined
-      ? body.baseUpdatedAt !== currentUpdatedAt
-      : isOlderTimestamp(incomingUpdatedAt, currentUpdatedAt)) {
-      sendJson(res, 409, {
-        error: "Stale document save rejected",
-        document: getDocument(),
-        revisions: await getRevisionResponse()
-      });
+    const current = getDocument();
+    const textOnly = body.review === undefined && typeof body.baseMarkdownVersion === "string";
+    const staleText = body.baseMarkdownVersion !== undefined && body.baseMarkdownVersion !== current.markdownVersion;
+    const staleReview = (body.baseUpdatedAt ?? body.review?.updatedAt) !== current.review.updatedAt;
+    // A lost response can be retried without generating another revision.
+    if (textOnly && markdown === current.markdown) {
+      if (!body.autosave && !staleText) rollingAutosave = null;
+      sendJson(res, 200, current);
       return true;
     }
-
-    setDocument(
-      {
-        ...getDocument(),
-        markdown,
-        review: {
-          ...normalizeReview(review),
-          title: review.title || titleFromMarkdown(markdown),
-          updatedAt
-        }
-      },
-      "document:put"
-    );
-
-    if (markdown !== previousMarkdown) {
-      await createRevision(markdown, {
-        reason: "Saved draft",
-        parentId: (await readRevisionState()).currentRevisionId,
-        title: review.title || titleFromMarkdown(markdown)
-      });
-    }
-
-    // A successful save acknowledges the actual draft and sidecars on disk.
-    await flushPendingCheckpoint();
-    sendJson(res, 200, getDocument());
+    if (staleText || (!textOnly && staleReview)) throw new DraftChanged();
+    if (!body.autosave) rollingAutosave = null;
+    const review = textOnly ? current.review : normalizeReview(body.review ?? current.review);
+    const history = await commitDocument({
+      ...current, markdown,
+      lastSaveId: typeof body.saveId === "string" ? body.saveId : undefined,
+      review: {
+        ...review, title: review.title || titleFromMarkdown(markdown),
+        updatedAt: nextVersion(current.review.updatedAt)
+      }
+    }, "document:put", { reviewChanged: !textOnly, autosave: textOnly && body.autosave === true });
+    sendJson(res, 200, history && body.includeRevisions ? {
+      ...getDocument(), revisionState: { currentRevisionId: history.currentRevisionId, revisions: history.revisions.toReversed() }
+    } : getDocument());
     return true;
   }
 
   if (req.method === "POST" && url.pathname === "/api/revisions/restore") {
     const body = documentBody;
+    if (body.baseUpdatedAt !== getDocument().review.updatedAt ||
+        (body.baseMarkdownVersion !== undefined && body.baseMarkdownVersion !== getDocument().markdownVersion)) {
+      throw new DraftChanged();
+    }
     const revisionId = typeof body.revisionId === "string" ? body.revisionId : "";
     const revisionState = await readRevisionState();
     const revision = revisionState.revisions.find((item) => item.id === revisionId);
@@ -2973,11 +3073,13 @@ async function routeApi(req, res, url, documentBody) {
       return true;
     }
 
-    const createdAt = nowIso();
+    if (revision.hash && hashMarkdown(markdown) !== revision.hash) throw new DraftChanged();
+    const createdAt = nextVersion(getDocument().review.updatedAt);
     const review = normalizeReview(getDocument().review);
-    setDocument(
+    await commitDocument(
       {
         ...getDocument(),
+        lastSaveId: undefined,
         markdown,
         review: {
           ...review,
@@ -2997,11 +3099,8 @@ async function routeApi(req, res, url, documentBody) {
           updatedAt: createdAt
         }
       },
-      "document:revision-restore"
+      "document:revision-restore", { revisionId: revision.id }
     );
-
-    await setCurrentRevisionId(revision.id);
-    await checkpoint();
 
     sendJson(res, 200, {
       document: getDocument(),
@@ -3013,14 +3112,10 @@ async function routeApi(req, res, url, documentBody) {
   if (req.method === "POST" && url.pathname === "/api/agent/message") {
     const body = documentBody;
     if (body.document && typeof body.document === "object") {
-      setDocument(
-        {
-          ...getDocument(),
-          markdown: typeof body.document.markdown === "string" ? body.document.markdown : getDocument().markdown,
-          review: body.document.review && typeof body.document.review === "object" ? body.document.review : getDocument().review
-        },
-        "document:agent-sync"
-      );
+      // Legacy agent requests carried a whole document. Do not use them
+      // as an unversioned second save path.
+      if (body.document.markdown !== getDocument().markdown ||
+          body.document.review?.updatedAt !== getDocument().review.updatedAt) throw new DraftChanged();
     }
 
     const source = body.source === "thread" ? "thread" : "chat";
@@ -3100,51 +3195,50 @@ async function processAgentQueueTurn() {
   if (!turn) return;
 
   try {
-    const runtimeSelection = await resolveAgentRuntimeSelection(getDocument().agentSession);
-      updateSession(
-        {
-          status: "running",
-          runtime: runtimeSelection.status.id,
-          model: runtimeSelection.model,
-          configuredRuntime: runtimeSelection.configuredRuntime,
-          configuredModel: runtimeSelection.configuredModel,
-          effort: runtimeSelection.effort,
-          configuredEffort: runtimeSelection.configuredEffort,
-          queueDepth: agentQueue.length,
-          activeTurn: {
-            id: turn.id,
-            source: turn.source,
-            threadId: turn.threadId,
-            createdAt: turn.createdAt
-          },
-          lastError: null
-        },
-        "agent:running"
-      );
+    const config = await resolveAgentRuntimeSelection(getDocument().agentSession);
+    await writeDocument(() => {
+      updateSession({
+        status: "running",
+        runtime: config.status.id,
+        model: config.model,
+        configuredRuntime: config.configuredRuntime,
+        configuredModel: config.configuredModel,
+        effort: config.effort,
+        configuredEffort: config.configuredEffort,
+        queueDepth: agentQueue.length,
+        activeTurn: { id: turn.id, source: turn.source, threadId: turn.threadId, createdAt: turn.createdAt },
+        lastError: null
+      }, "agent:running");
+    });
 
-      const output = await runAgentRuntime(turn, runtimeSelection);
-      applyAgentOutput(turn, output);
-      updateSession(
-        {
-          status: "idle",
-          turnCount: getDocument().agentSession.turnCount + 1,
-          queueDepth: agentQueue.length,
-          activeTurn: null,
-          lastRunAt: nowIso(),
-          lastError: null,
-          lastUsage: output?.usage ?? null
-        },
-        "agent:complete"
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const reply = /timed out/i.test(message)
-        ? `Agent run failed: timed out after ${formatDuration(agentTimeoutMs)}. The document was not changed. Try a narrower instruction or retry.`
-        : `Agent run failed: ${message}`;
+    // The proposal must be anchored to the text actually provided to the
+    // agent. Keep the full source out of the serialized chat context.
+    const originalMarkdown = getDocument().markdown;
+    const output = await runAgentRuntime(turn, config);
+    await writeDocument(async () => {
+      await writeCheckpoint(recoverPendingCommit);
+      applyAgentOutput(turn, output, originalMarkdown);
+      updateSession({
+        status: "idle",
+        turnCount: getDocument().agentSession.turnCount + 1,
+        queueDepth: agentQueue.length,
+        activeTurn: null,
+        lastRunAt: nowIso(),
+        lastError: null,
+        lastUsage: output?.usage ?? null
+      }, "agent:complete");
+      await flushPendingCheckpoint();
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const reply = /timed out/i.test(message)
+      ? `Agent run failed: timed out after ${formatDuration(agentTimeoutMs)}. The document was not changed. Try a narrower instruction or retry.`
+      : `Agent run failed: ${message}`;
+    await writeDocument(() => {
       applyAgentOutput(turn, { reply });
       updateSession({ status: "idle", queueDepth: agentQueue.length, activeTurn: null, lastError: message }, "agent:error");
-    }
-
+    });
+  }
   await processAgentQueueTurn();
 }
 
@@ -4086,12 +4180,15 @@ function applySingleTextReplacement(markdown, original, replacement) {
 
   for (const candidate of candidates) {
     const index = markdown.indexOf(candidate);
+    if (index >= 0 && markdown.indexOf(candidate, index + 1) >= 0) return markdown;
     if (index >= 0) return `${markdown.slice(0, index)}${replacement}${markdown.slice(index + candidate.length)}`;
   }
 
   const flexiblePattern = original.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
   if (!flexiblePattern) return markdown;
-  const match = markdown.match(new RegExp(flexiblePattern));
+  const matches = markdown.matchAll(new RegExp(flexiblePattern, "g"));
+  const match = matches.next().value;
+  if (!matches.next().done) return markdown;
   if (!match || match.index === undefined) return markdown;
 
   return `${markdown.slice(0, match.index)}${replacement}${markdown.slice(match.index + match[0].length)}`;
@@ -4123,7 +4220,7 @@ function buildFallbackProposalFromReplaceWithEdits(turn, output, markdown) {
   };
 }
 
-function applyAgentOutput(turn, output) {
+function applyAgentOutput(turn, output, originalMarkdown = getDocument().markdown) {
   const normalizedOutput = normalizeAgentOutputForTurn(turn, output);
   const usage = output?.usage ?? null;
   const createdAt = nowIso();
@@ -4136,7 +4233,7 @@ function applyAgentOutput(turn, output) {
         ? [normalizedOutput.documentProposal]
         : [];
     const fallbackDocumentProposal =
-      rawDocumentProposals.length === 0 ? buildFallbackProposalFromReplaceWithEdits(turn, normalizedOutput, doc.markdown) : null;
+      rawDocumentProposals.length === 0 ? buildFallbackProposalFromReplaceWithEdits(turn, normalizedOutput, originalMarkdown) : null;
     const documentProposals = fallbackDocumentProposal ? [fallbackDocumentProposal] : rawDocumentProposals;
     const chatReply = typeof normalizedOutput.chatReply === "string" ? normalizedOutput.chatReply.trim() : "";
     const explicitReply = typeof normalizedOutput.reply === "string" ? normalizedOutput.reply.trim() : "";
@@ -4258,7 +4355,7 @@ function applyAgentOutput(turn, output) {
         threadId: turn.threadId,
         title: String(proposal.title || (turn.source === "thread" ? "Thread edit proposal" : "Document edit proposal")),
         summary: String(proposal.summary || "Review the proposed Markdown replacement before accepting."),
-        originalMarkdown: doc.markdown,
+        originalMarkdown,
         replacementMarkdown: String(proposal.replacementMarkdown),
         status: "open",
         changeDecisions: {},
@@ -4289,7 +4386,7 @@ function applyAgentOutput(turn, output) {
         chat: nextChat,
         proposals: nextProposals,
         contextLedger: appendLedgerEvents(doc.review.contextLedger, ledgerEvents),
-        updatedAt: createdAt
+        updatedAt: nextVersion(doc.review.updatedAt)
       }
     };
   }, "agent:applied");
@@ -4364,7 +4461,24 @@ if (await handOffToExistingServer(requestedMarkdownArg)) {
 await loadDocumentIntoMemory();
 
 try {
-  await startServer();
+  const server = await startServer();
+  let closing = false;
+  const shutdown = async () => {
+    if (closing) return;
+    closing = true;
+    closeDraftWatcher();
+    server.close();
+    for (const response of subscribers) response.end();
+    try {
+      await writeDocument(flushPendingCheckpoint);
+      process.exit(0);
+    } catch (error) {
+      console.error("Could not finish saving", error);
+      process.exit(1);
+    }
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
 } catch (error) {
   if (error?.code === "EADDRINUSE") {
     if (await handOffToExistingServer(requestedMarkdownArg)) {

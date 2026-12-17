@@ -243,6 +243,8 @@ export interface FileInfo {
 }
 
 export interface DocumentState {
+  markdownVersion?: string;
+  lastSaveId?: string;
   id?: string;
   markdown: string;
   review: ReviewState;

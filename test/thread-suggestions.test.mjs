@@ -125,3 +125,29 @@ test("thread suggestions use a fuzzy window when the target passage has moved or
   assert.match(nextMarkdown, /\n\nOutro\.\n$/);
   assert.doesNotMatch(nextMarkdown, /Keycard\.ai frames agent access/);
 });
+
+test("accept updates only the contextual match and never guesses between duplicates", () => {
+  const original = "Open daily.";
+  const suggestion = makeSuggestion({ original, replacement: "Weekends only." });
+  const anchor = {
+    kind: "markdown-range",
+    exact: original,
+    prefix: "Paris: Open daily. Oxford:",
+    suffix: "",
+    start: 27,
+    end: 38
+  };
+  const doc = "Schedule for this winter season. Paris: Open daily.\n\nOxford: Open daily.\n";
+  assert.equal(
+    applyThreadSuggestionToMarkdown(doc, makeThread(anchor), suggestion),
+    doc.replace("Oxford: Open daily.", "Oxford: Weekends only.")
+  );
+  assert.equal(applyThreadSuggestionToMarkdown(doc, makeThread({ ...anchor, prefix: "" }), suggestion), doc);
+});
+
+test("another occurrence of the replacement doesn't block a targeted suggestion", () => {
+  const original = "Tuesday";
+  const suggestion = makeSuggestion({ original, replacement: "Sunday" });
+  const thread = makeThread({ kind: "markdown-range", exact: original, start: 15, end: 22 });
+  assert.equal(applyThreadSuggestionToMarkdown("Sunday through Tuesday", thread, suggestion), "Sunday through Sunday");
+});

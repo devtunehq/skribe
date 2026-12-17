@@ -45,7 +45,10 @@ export function DraftRecoveryDialog({ storageKey, saved, onRestore }: {
       <section className="settings-dialog recovery-dialog">
         <header className="settings-dialog-header">
           <div>
-            <span>Draft recovery</span>
+            <span>
+              Draft recovery{copies.length > 1 ? ` · ${copies.length} copies` : ""}
+              {copies.length > 1 && copy.savedAt ? ` · ${new Date(copy.savedAt).toLocaleString()}` : ""}
+            </span>
             <h2 id="recovery-title">Unsaved browser copy</h2>
           </div>
           <button type="button" className="ghost-button small" onClick={later}>Later</button>

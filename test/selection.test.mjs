@@ -63,3 +63,25 @@ test("deleting an entire selected block removes the block without leaving an emp
 
   assert.equal(nextMarkdown, "Keep before.\n\nKeep after.\n");
 });
+
+test("repeated anchors use surrounding words after shifts and reject ambiguous replacements", () => {
+  const original = "Paris: Open daily.\n\nOxford: Open daily.\n";
+  const start = original.lastIndexOf("Open daily.");
+  const draft = buildSelectionFromMarkdownRange(original, start, start + 11);
+  const edited = "Schedule for this winter season. " + original;
+  assert.equal(resolveSelectionDraftRange(edited, draft).start, edited.lastIndexOf("Open daily."));
+  assert.equal(resolveSelectionDraftRange("Open daily.\n\nOpen daily.", { ...draft, prefix: "", suffix: "" }), null);
+  assert.equal(deleteSelectionDraftFromMarkdown(edited, draft), edited.replace("Oxford: Open daily.", "Oxford:"));
+});
+
+test("deletion keeps partially selected heading markers and adjacent code fences intact", () => {
+  function remove(markdown, selected) {
+    const start = markdown.indexOf(selected);
+    const draft = buildSelectionFromMarkdownRange(markdown, start, start + selected.length);
+    return deleteSelectionDraftFromMarkdown(markdown, draft);
+  }
+  assert.equal(remove("## Old heading\n", "Old "), "## heading\n");
+  const code = "```js\r\nalert(1);\r\n```";
+  assert.equal(remove(code + "\r\n\r\nDelete me\r\n", "Delete me"), code + "\r\n");
+  assert.equal(remove(code + "\r\n\r\nKeep me\r\n", "alert(1);"), "Keep me\r\n");
+});

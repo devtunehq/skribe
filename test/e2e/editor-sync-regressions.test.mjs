@@ -241,6 +241,7 @@ test("a remote document edit repaints the live editor without a click", async (t
       method: "PUT",
       body: JSON.stringify({
         markdown: "# Draft\n\nRemote replaced body.\n",
+        baseUpdatedAt: current.payload.review.updatedAt,
         review: { ...current.payload.review, updatedAt: new Date().toISOString() }
       })
     });
@@ -392,5 +393,310 @@ test("an unavailable recovery store does not prevent a file save", async (t) => 
     await waitFor(cdp, "document.querySelector('.toast')?.textContent.includes('recovery unavailable')");
     await waitFor(cdp, "Boolean(document.querySelector('.save-pill.is-saved'))");
     assert.equal(await readFile(markdownPath, "utf8"), "Start here\n");
+  });
+});
+
+test("undo cannot rewind another writer's saved text or conversation", async (t) => {
+  await withApp(t, "Opening\n", async ({ browser: { cdp }, server, markdownPath }) => {
+    await placeCaretAtEnd(cdp, "block-0");
+    await insertText(cdp, " from A");
+    await waitForFileText(markdownPath, /from A/);
+    await waitFor(cdp, "!!document.querySelector('.save-pill.is-saved')");
+    const get = async () => (await jsonRequest(server.baseUrl, "/api/document")).payload;
+    const a = await get();
+    const markdown = "Opening from A, then B\n";
+    const review = {
+      ...a.review,
+      chat: [{ id: "b", author: "human", body: "B comment", createdAt: new Date().toISOString() }]
+    };
+    await jsonRequest(server.baseUrl, "/api/document", {
+      method: "PUT",
+      body: JSON.stringify({ markdown, review, baseUpdatedAt: a.review.updatedAt })
+    });
+    await waitFor(cdp, "document.querySelector('[data-block-id]').textContent.includes('then B')");
+    await placeCaretAtEnd(cdp, "block-0");
+    await press(cdp, "z", { ctrlKey: true, code: "KeyZ", keyCode: 90 });
+    await press(cdp, "s", { ctrlKey: true, code: "KeyS", keyCode: 83 });
+    await waitFor(cdp, "!!document.querySelector('.save-pill.is-saved')");
+    assert.equal(await readFile(markdownPath, "utf8"), markdown);
+    assert.equal((await get()).review.chat.length, 1);
+  });
+});
+
+test("a review-only agent reply arriving between Enter and save preserves both changes", async (t) => {
+  await withApp(t, "Opening\n", async ({ browser: { cdp }, server, markdownPath }) => {
+    await waitFor(cdp, "document.documentElement.dataset.eventsConnected === 'true'");
+    await evaluate(
+      cdp,
+      `(() => {
+      const original = window.fetch;
+      window.fetch = async (url, init) => {
+        if (init?.method === "PUT" && url === "/api/document") {
+          await new Promise(resolve => { window.sendNow = resolve; });
+          window.fetch = original;
+        }
+        return original(url,init);
+      };
+    })()`
+    );
+    await placeCaretAtEnd(cdp, "block-0");
+    await insertText(cdp, " from A");
+    await press(cdp, "Enter", { keyCode: 13 });
+    await waitFor(cdp, "!!window.sendNow");
+    await jsonRequest(server.baseUrl, "/api/agent/message", {
+      method: "POST",
+      body: JSON.stringify({ source: "chat", body: "Summary please" })
+    });
+    await waitFor(cdp, "fetch('/api/document').then(r=>r.json()).then(doc=>doc.review.chat.length === 1)");
+    await evaluate(cdp, "window.sendNow(); true");
+    await waitFor(cdp, "!document.querySelector('.save-pill.is-saving')");
+    assert.equal(await evaluate(cdp, "!!document.querySelector('.save-pill.is-saved')"), true);
+    const saved = await readFile(markdownPath, "utf8");
+    assert.match(saved, /Opening from A/);
+    assert.doesNotMatch(saved, /\u200b/);
+    assert.equal((await jsonRequest(server.baseUrl, "/api/document")).payload.review.chat.length, 1);
+  });
+});
+
+test("input method pre-edit stays off disk until the candidate is committed", async (t) => {
+  await withApp(t, "Opening\n", async ({ browser: { cdp }, markdownPath }) => {
+    await placeCaretAtEnd(cdp, "block-0");
+    await cdp.send("Input.imeSetComposition", { text: "nihao", selectionStart: 5, selectionEnd: 5 });
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    assert.equal(await readFile(markdownPath, "utf8"), "Opening\n");
+    await insertText(cdp, "你好");
+    assert.equal(await waitForFileText(markdownPath, /Opening你好/), "Opening你好\n");
+  });
+});
+
+test("a long draft journals only the changed paragraph and recovers the last keystroke", async (t) => {
+  const original = "Opening\n\n" + "Untouched paragraph.\n\n".repeat(1500);
+  await withApp(t, original, async ({ browser: { cdp }, server }) => {
+    await placeCaretAtEnd(cdp, "block-0");
+    await evaluate(
+      cdp,
+      `(() => {
+      window.fetch = () => new Promise(() => {});
+      window.sizes = [];
+      const write = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(key, value) {
+        window.sizes.push(value.length);
+        return write.call(this, key, value);
+      };
+    })()`
+    );
+    for (const ch of " abcdef") await insertText(cdp, ch);
+    const sizes = await evaluate(cdp, "window.sizes");
+    assert.ok(sizes.length >= 7);
+    assert.equal(await evaluate(cdp, "document.querySelectorAll('[data-block-id]').length"), 1501);
+    assert.ok(await evaluate(cdp, "document.querySelectorAll('.editable-block-controls').length < 300"));
+    assert.ok(
+      sizes.slice(1).every((size) => size < 512),
+      sizes.join(",")
+    );
+    assert.equal(await forceReload(cdp, server.baseUrl), original.replace("Opening", "Opening abcdef"));
+  });
+});
+
+test("paste uses source offsets in a CRLF file", async (t) => {
+  await withApp(t, "Intro\r\n\r\nABCDEF\r\n", async ({ browser: { cdp }, markdownPath }) => {
+    await placeCaretAtEnd(cdp, "block-1");
+    await evaluate(
+      cdp,
+      `(() => {
+      const data = new DataTransfer();
+      data.setData("text/markdown","**new**");
+      const event = new ClipboardEvent("paste",{bubbles:true,cancelable:true,clipboardData:data});
+      document.activeElement.dispatchEvent(event);
+    })()`
+    );
+    assert.equal(await waitForFileText(markdownPath, /new/), "Intro\r\n\r\nABCDEF**new**\r\n");
+  });
+});
+
+test("declining a pending proposal preserves all 21 subsequent line edits on disk", async (t) => {
+  const lines = Array.from({ length: 60 }, (_, i) => `Line ${i}\n`);
+  const originalMarkdown = lines.join("");
+  await withApp(t, originalMarkdown, async ({ browser: { cdp }, server, markdownPath }) => {
+    const proposal = {
+      id: "p",
+      title: "Update first line",
+      summary: "Change one line",
+      author: "agent",
+      source: "chat",
+      originalMarkdown,
+      replacementMarkdown: "Agent line\n" + lines.slice(1).join(""),
+      status: "open",
+      createdAt: new Date().toISOString()
+    };
+    const current = (await jsonRequest(server.baseUrl, "/api/document")).payload;
+    const manual = lines.map((line, i) => (i > 0 && i <= 21 ? `Manual ${i}\n` : line)).join("");
+    const result = await jsonRequest(server.baseUrl, "/api/document", {
+      method: "PUT",
+      body: JSON.stringify({
+        markdown: manual,
+        baseUpdatedAt: current.review.updatedAt,
+        review: { ...current.review, proposals: [proposal] }
+      })
+    });
+    assert.equal(result.response.status, 200);
+    await waitFor(cdp, "!!document.querySelector('.inline-proposal-review-bar .ghost-button')");
+    await evaluate(cdp, "document.querySelector('.inline-proposal-review-bar .ghost-button').click();true");
+    await waitFor(cdp, "fetch('/api/document').then(r=>r.json()).then(d=>d.review.proposals[0].status==='rejected')");
+    assert.equal(await readFile(markdownPath, "utf8"), manual);
+  });
+});
+
+test("a lost HTTP response cannot strand edits made after the server saved", async (t) => {
+  await withApp(t, "Draft\n", async ({ browser: { cdp }, markdownPath }) => {
+    await waitFor(cdp, "document.documentElement.dataset.eventsConnected === 'true'");
+    await placeCaretAtEnd(cdp, "block-0");
+    await evaluate(
+      cdp,
+      `(() => {
+      const real = window.fetch;
+      window.fetch = async (url, init) => {
+        if (init?.method !== "PUT" || url !== "/api/document") return real(url, init);
+        window.fetch = real;
+        await real(url, init);
+        window.responseLost = true;
+        throw new TypeError("response lost");
+      };
+    })()`
+    );
+    await insertText(cdp, " one");
+    await waitFor(cdp, "window.responseLost");
+    await insertText(cdp, " two");
+    await press(cdp, "s", { ctrlKey: true, code: "KeyS", keyCode: 83 });
+    await waitFor(cdp, "!document.querySelector('.save-pill.is-saving')");
+    assert.equal(await readFile(markdownPath, "utf8"), "Draft one two\n");
+  });
+});
+
+test("external saves refresh an idle tab but never overwrite a local edit", async (t) => {
+  await withApp(t, "Original\n", async ({ browser: { cdp }, markdownPath }) => {
+    await waitFor(cdp, "document.documentElement.dataset.eventsConnected === 'true'");
+    await writeFile(markdownPath, "From disk\n");
+    await waitFor(cdp, "document.querySelector('[data-block-id]').textContent === 'From disk'");
+    await placeCaretAtEnd(cdp, "block-0");
+    await insertText(cdp, " and browser");
+    await writeFile(markdownPath, "New external edit\n");
+    await waitFor(cdp, "!!document.querySelector('.save-pill.is-error')");
+    assert.equal(await evaluate(cdp, "document.activeElement.textContent"), "From disk and browser");
+    assert.equal(await readFile(markdownPath, "utf8"), "New external edit\n");
+    assert.equal(await evaluate(cdp, backupCount), 1);
+  });
+});
+
+test("pagehide sends small text saves with keepalive and leaves review data on the server", async (t) => {
+  await withApp(t, "Draft\n", async ({ browser: { cdp }, markdownPath }) => {
+    await placeCaretAtEnd(cdp, "block-0");
+    await evaluate(
+      cdp,
+      `(() => {
+      const real = window.fetch;
+      window.fetch = (url, init) => {
+        if (url === "/api/document" && init?.method === "PUT") {
+          window.lastWrite = { keepalive: init.keepalive, ...JSON.parse(init.body) };
+        }
+        return real(url, init);
+      };
+    })()`
+    );
+    await insertText(cdp, " now");
+    await evaluate(cdp, "window.dispatchEvent(new Event('pagehide'))");
+    const body = await evaluate(cdp, "window.lastWrite");
+    assert.equal(body.keepalive, true);
+    assert.equal(body.review, undefined);
+    assert.equal(body.markdown, "Draft now\n");
+    assert.equal(await waitForFileText(markdownPath, /now/), body.markdown);
+  });
+});
+
+test("a local server restart retries unsaved text without an online event", async (t) => {
+  await withApp(t, "Draft\n", async ({ browser: { cdp }, server, markdownPath }) => {
+    await waitFor(cdp, "document.documentElement.dataset.eventsConnected === 'true'");
+    const port = Number(new URL(server.baseUrl).port);
+    const exited = new Promise((resolve) => server.child.once("exit", resolve));
+    server.child.kill("SIGTERM");
+    assert.equal(await exited, 0);
+    await placeCaretAtEnd(cdp, "block-0");
+    await insertText(cdp, " through restart");
+    await waitFor(cdp, "!!document.querySelector('.save-pill.is-error')");
+    assert.equal(await evaluate(cdp, backupCount), 1);
+    const restarted = await startSkribeServer(markdownPath, {
+      port,
+      env: { SKRIBE_CONFIG_DIR: server.configDir, SKRIBE_DATA_DIR: server.dataDir }
+    });
+    try {
+      await waitFor(cdp, "!!document.querySelector('.save-pill.is-saved')", 12000);
+      assert.equal(await readFile(markdownPath, "utf8"), "Draft through restart\n");
+      assert.equal(await evaluate(cdp, backupCount), 0);
+    } finally {
+      await restarted.stop();
+    }
+  });
+});
+
+test("rich text keeps inline emphasis and excludes clipboard style and script text", async (t) => {
+  await withApp(t, "Draft\n", async ({ browser: { cdp }, markdownPath }) => {
+    await placeCaretAtEnd(cdp, "block-0");
+    await evaluate(
+      cdp,
+      `(() => {
+      const el = document.activeElement;
+      el.innerHTML = 'Draft <style>ignored CSS</style><span style="font-weight:700">bold</span>' +
+        ' and <span style="font-style:italic">italics</span><script>ignored script</script>';
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" }));
+    })()`
+    );
+    assert.equal(await waitForFileText(markdownPath, /italics/), "Draft **bold** and *italics*\n");
+  });
+});
+
+test("a delayed text save cannot give a queued review permission to erase a newer reply", async (t) => {
+  await withApp(t, "Draft\n", async ({ browser: { cdp }, server, markdownPath }) => {
+    const get = async () => (await jsonRequest(server.baseUrl, "/api/document")).payload;
+    const initial = await get();
+    const note = { id: "old", author: "human", body: "First", createdAt: new Date().toISOString() };
+    const seed = await jsonRequest(server.baseUrl, "/api/document", {
+      method: "PUT",
+      body: JSON.stringify({
+        markdown: initial.markdown,
+        baseUpdatedAt: initial.review.updatedAt,
+        review: { ...initial.review, chat: [note] }
+      })
+    });
+    assert.equal(seed.response.status, 200);
+    await evaluate(cdp, "document.querySelector('.panel-tabs button:nth-child(2)').click()");
+    await waitFor(cdp, "!!document.querySelector('.chat-panel .message-bubble')");
+    await evaluate(
+      cdp,
+      `(() => {
+      window.confirm = () => true;
+      const real = window.fetch;
+      window.fetch = async (url, init) => {
+        if (url === "/api/document" && init?.method === "PUT") {
+          window.fetch = real;
+          await new Promise(resolve => { window.releaseText = resolve; });
+        }
+        return real(url, init);
+      };
+    })()`
+    );
+    await placeCaretAtEnd(cdp, "block-0");
+    await insertText(cdp, " updated");
+    await waitFor(cdp, "!!window.releaseText");
+    await evaluate(cdp, "document.querySelector('.chat-clear-button').click()");
+    await waitFor(cdp, "!document.querySelector('.chat-panel .message-bubble')");
+    await jsonRequest(server.baseUrl, "/api/agent/message", {
+      method: "POST",
+      body: JSON.stringify({ source: "chat", body: "Summary please" })
+    });
+    await waitFor(cdp, "fetch('/api/document').then(r => r.json()).then(d => d.review.chat.length === 2)");
+    await evaluate(cdp, "window.releaseText(); true");
+    await waitFor(cdp, "!document.querySelector('.save-pill.is-saving')");
+    assert.equal(await readFile(markdownPath, "utf8"), "Draft updated\n");
+    assert.equal((await get()).review.chat.at(-1)?.author, "agent");
   });
 });

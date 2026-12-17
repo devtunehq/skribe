@@ -131,128 +131,6 @@ export function buildSelection(markdown: string, selectedText: string): Selectio
   };
 }
 
-export function applySuggestion(markdown: string, original: string, replacement: string) {
-  if (!original) return markdown;
-  if (markdown.includes(replacement)) return markdown;
-
-  const index = markdown.indexOf(original);
-  if (index === -1) {
-    const whitespaceFlexible = original.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
-    const match = markdown.match(new RegExp(whitespaceFlexible));
-    if (match && match.index !== undefined) {
-      return `${markdown.slice(0, match.index)}${replacement}${markdown.slice(match.index + match[0].length)}`;
-    }
-
-    const renderedRange = findRenderedMarkdownRange(markdown, original);
-    if (!renderedRange) return markdown;
-    return `${markdown.slice(0, renderedRange.start)}${replacement}${markdown.slice(renderedRange.end)}`;
-  }
-  return `${markdown.slice(0, index)}${replacement}${markdown.slice(index + original.length)}`;
-}
-
-function findRenderedMarkdownRange(markdown: string, renderedNeedle: string) {
-  const characters = renderedMarkdownCharacters(markdown);
-  const renderedText = characters.map((character) => character.value).join("");
-  const pattern = renderedNeedle
-    .trim()
-    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/\s+/g, "\\s+");
-  if (!pattern) return null;
-
-  const match = renderedText.match(new RegExp(pattern));
-  if (!match || match.index === undefined) return null;
-
-  const firstCharacter = characters[match.index];
-  const lastCharacter = characters[match.index + match[0].length - 1];
-  if (!firstCharacter || !lastCharacter) return null;
-
-  return {
-    start:
-      firstCharacter.linkStart !== undefined && firstCharacter.sourceIndex === firstCharacter.linkLabelStart
-        ? firstCharacter.linkStart
-        : firstCharacter.sourceIndex,
-    end:
-      lastCharacter.linkEnd !== undefined && lastCharacter.sourceIndex === (lastCharacter.linkLabelEnd ?? 0) - 1
-        ? lastCharacter.linkEnd
-        : lastCharacter.sourceIndex + 1
-  };
-}
-
-function renderedMarkdownCharacters(markdown: string) {
-  const characters: Array<{
-    value: string;
-    sourceIndex: number;
-    linkStart?: number;
-    linkEnd?: number;
-    linkLabelStart?: number;
-    linkLabelEnd?: number;
-  }> = [];
-
-  for (let index = 0; index < markdown.length; index += 1) {
-    // Inline images have no rendered text, so contribute no characters — skip the
-    // whole syntax before the link rule can match the "[alt](src)" tail.
-    const imageMatch = markdown.slice(index).match(/^!\[[^\]\n]*\]\([^)\s]+\)/);
-    if (imageMatch) {
-      index += imageMatch[0].length - 1;
-      continue;
-    }
-
-    const linkMatch = markdown.slice(index).match(/^\[([^\]\n]+)\]\(([^)\s]+)\)/);
-    if (linkMatch) {
-      const label = linkMatch[1];
-      const labelStart = index + 1;
-      const labelEnd = labelStart + label.length;
-      const linkEnd = index + linkMatch[0].length;
-      for (let offset = 0; offset < label.length; offset += 1) {
-        characters.push({
-          value: label[offset],
-          sourceIndex: labelStart + offset,
-          linkStart: index,
-          linkEnd,
-          linkLabelStart: labelStart,
-          linkLabelEnd: labelEnd
-        });
-      }
-      index = linkEnd - 1;
-      continue;
-    }
-
-    // An autolink <https://…> renders the URL as its visible text; map its
-    // characters like a link label so the angle brackets don't shift offsets.
-    const autolinkMatch = markdown.slice(index).match(/^<((?:https?|mailto):[^>\s]+)>/);
-    if (autolinkMatch) {
-      const url = autolinkMatch[1];
-      const labelStart = index + 1;
-      const labelEnd = labelStart + url.length;
-      const linkEnd = index + autolinkMatch[0].length;
-      for (let offset = 0; offset < url.length; offset += 1) {
-        characters.push({
-          value: url[offset],
-          sourceIndex: labelStart + offset,
-          linkStart: index,
-          linkEnd,
-          linkLabelStart: labelStart,
-          linkLabelEnd: labelEnd
-        });
-      }
-      index = linkEnd - 1;
-      continue;
-    }
-
-    const twoCharacterMarker = markdown.slice(index, index + 2);
-    if (twoCharacterMarker === "**" || twoCharacterMarker === "__" || twoCharacterMarker === "~~") {
-      index += 1;
-      continue;
-    }
-
-    const character = markdown[index];
-    if (character === "*" || character === "_" || character === "`") continue;
-    characters.push({ value: character, sourceIndex: index });
-  }
-
-  return characters;
-}
-
 export function extractOutline(markdown: string, blocks = parseMarkdownBlocks(markdown)) {
   const outline: Array<{ id: string; level: number; title: string }> = [];
   for (const block of blocks) {
@@ -611,7 +489,8 @@ export function shouldPasteAsMarkdownBlocks(value: string) {
 export function spliceMarkdownPaste(markdown: string, start: number, end: number, insertion: string, blockMode: boolean) {
   const safeStart = clampMarkdownIndex(Math.min(start, end), 0, markdown.length);
   const safeEnd = clampMarkdownIndex(Math.max(start, end), safeStart, markdown.length);
-  const text = blockMode ? normalizeMarkdownPaste(insertion) : insertion.replace(/\r\n/g, "\n");
+  const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
+  const text = (blockMode ? normalizeMarkdownPaste(insertion) : insertion).replace(/\r?\n/g, newline);
   if (!text) return markdown;
 
   if (!blockMode) {
@@ -620,7 +499,8 @@ export function spliceMarkdownPaste(markdown: string, start: number, end: number
 
   const before = markdown.slice(0, safeStart).trimEnd();
   const after = markdown.slice(safeEnd).trimStart();
-  return [before, text.trim(), after].filter(Boolean).join("\n\n").trimEnd().concat("\n");
+  const joined = [before, text.trim(), after].filter(Boolean).join(newline + newline);
+  return after ? joined : joined + newline;
 }
 
 // Replace only the selected source interval. Retain existing gaps except
@@ -685,6 +565,36 @@ export function deleteMarkdownBlock(markdown: string, blockId: string) {
   return updateMarkdownBlock(markdown, blockId, "");
 }
 
+// Structural commands preserve original source for surviving nodes.
+// Gaps belong to their neighbours, including mixed line endings and hard breaks.
+export function patchBlockSequence(markdown: string, blocks: MarkdownBlock[], next: MarkdownBlock[]) {
+  const ranges: BlockSourceRange[] = [];
+  parseMarkdownBlocks(markdown, ranges);
+  if (!ranges.length) return serializeMarkdownBlocks(next);
+  if (ranges.length !== blocks.length) throw new Error("Block positions changed");
+  const positions = new Map(blocks.map((block, index) => [block.id, index]));
+  const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
+  let result = markdown.slice(0, ranges[0].start);
+  const tight = (a: MarkdownBlock, b: MarkdownBlock) => isListBlockType(a.type) && a.type === b.type;
+  next.forEach((block, i) => {
+    const index = positions.get(block.id);
+    if (i > 0) {
+      const previous = next[i - 1];
+      const left = positions.get(previous.id);
+      const gapIndex = next.length === blocks.length ? i : index !== undefined && index > 0 ? index :
+        left !== undefined && left + 1 < ranges.length ? left + 1 : 0;
+      const gap = gapIndex ? markdown.slice(ranges[gapIndex - 1].end, ranges[gapIndex].start) : "";
+      const sameBoundary = gapIndex && tight(blocks[gapIndex - 1], blocks[gapIndex]) === tight(previous, block);
+      const needsBreak = previous.type === "paragraph" && block.type === "paragraph" && !/\n\s*\n/.test(gap);
+      result += sameBoundary && !needsBreak ? gap : newline.repeat(tight(previous, block) ? 1 : 2);
+    }
+    result += index !== undefined && block === blocks[index]
+      ? markdown.slice(ranges[index].start, ranges[index].end)
+      : serializeMarkdownBlock(block).replace(/\n/g, newline);
+  });
+  return result + markdown.slice(ranges[ranges.length - 1].end);
+}
+
 export function moveMarkdownBlock(
   markdown: string,
   blockId: string,
@@ -698,13 +608,14 @@ export function moveMarkdownBlock(
   const targetIndex = blocks.findIndex((block) => block.id === targetBlockId);
   if (sourceIndex === -1 || targetIndex === -1) return markdown;
 
+  const original = [...blocks];
   const [sourceBlock] = blocks.splice(sourceIndex, 1);
   const adjustedTargetIndex = blocks.findIndex((block) => block.id === targetBlockId);
   if (adjustedTargetIndex === -1) return markdown;
 
   const insertionIndex = placement === "before" ? adjustedTargetIndex : adjustedTargetIndex + 1;
   blocks.splice(insertionIndex, 0, sourceBlock);
-  return serializeMarkdownBlocks(blocks);
+  return patchBlockSequence(markdown, original, blocks);
 }
 
 function escapeTableCell(value: string) {
@@ -752,12 +663,11 @@ export function parseMarkdownTable(markdown: string) {
 // Structure edits on a table's Markdown text. Each parses, transforms the
 // headers/body, and re-serializes; an unparseable string (or an edit that would
 // break the 2-column / header-row minimums Markdown tables require) is returned
-// unchanged. Column alignment is not preserved — serializeMarkdownTable already
-// drops it on every edit, so these match that existing behaviour.
+// unchanged. Keep the surviving columns’ alignment markers.
 export function withTableColumnAdded(markdown: string) {
   const table = parseMarkdownTable(markdown);
   if (!table) return markdown;
-  return serializeMarkdownTable([...table.headers, ""], table.rows.map((row) => [...row, ""]));
+  return serializeMarkdownTable([...table.headers, ""], table.rows.map((row) => [...row, ""]), table.alignments);
 }
 
 export function withTableColumnRemoved(markdown: string, columnIndex: number) {
@@ -765,14 +675,14 @@ export function withTableColumnRemoved(markdown: string, columnIndex: number) {
   // A Markdown table needs at least two columns, so refuse to drop below that.
   if (!table || table.headers.length <= 2) return markdown;
   const dropColumn = (row: string[]) => row.filter((_, index) => index !== columnIndex);
-  return serializeMarkdownTable(dropColumn(table.headers), table.rows.map(dropColumn));
+  return serializeMarkdownTable(dropColumn(table.headers), table.rows.map(dropColumn), dropColumn(table.alignments));
 }
 
 export function withTableRowAdded(markdown: string) {
   const table = parseMarkdownTable(markdown);
   if (!table) return markdown;
   const emptyRow = Array.from({ length: table.headers.length }, () => "");
-  return serializeMarkdownTable(table.headers, [...table.rows, emptyRow]);
+  return serializeMarkdownTable(table.headers, [...table.rows, emptyRow], table.alignments);
 }
 
 export function withTableRowRemoved(markdown: string, rowIndex: number) {
@@ -781,15 +691,16 @@ export function withTableRowRemoved(markdown: string, rowIndex: number) {
   // at least one body row: a header-only table renders a synthetic placeholder row
   // that the live-save would serialize back, silently undoing the delete.
   if (!table || table.rows.length <= 1) return markdown;
-  return serializeMarkdownTable(table.headers, table.rows.filter((_, index) => index !== rowIndex));
+  return serializeMarkdownTable(table.headers, table.rows.filter((_, index) => index !== rowIndex), table.alignments);
 }
 
-export function serializeMarkdownTable(headers: string[], rows: string[][]) {
+export function serializeMarkdownTable(headers: string[], rows: string[][], alignments: string[] = []) {
   const normalizedRows = normalizeTableRows([headers, ...rows]);
   const width = normalizedRows[0]?.length ?? 2;
   const header = normalizedRows[0] ?? Array.from({ length: width }, () => "");
   const bodyRows = normalizedRows.slice(1);
-  const separator = Array.from({ length: width }, () => "---");
+  const separator = Array.from({ length: width }, (_, i) =>
+    alignments[i] === "center" ? ":---:" : alignments[i] === "left" ? ":---" : alignments[i] === "right" ? "---:" : "---");
   const serializeRow = (row: string[]) => `| ${row.map(escapeTableCell).join(" | ")} |`;
 
   return [serializeRow(header), serializeRow(separator), ...bodyRows.map(serializeRow)].join("\n");
@@ -798,7 +709,10 @@ export function serializeMarkdownTable(headers: string[], rows: string[][]) {
 export function htmlToInlineMarkdown(html: string) {
   const container = document.createElement("div");
   container.innerHTML = html;
+  return elementToInlineMarkdown(container);
+}
 
+export function elementToInlineMarkdown(container: HTMLElement) {
   const tableToMarkdown = (table: HTMLTableElement) => {
     const headerCells = Array.from(table.querySelectorAll("thead tr:first-child th, thead tr:first-child td"));
     const fallbackHeaderCells = Array.from(table.querySelectorAll("tr:first-child th, tr:first-child td"));
@@ -811,7 +725,8 @@ export function htmlToInlineMarkdown(html: string) {
       Array.from(row.querySelectorAll("th, td")).map((cell) => Array.from(cell.childNodes).map(walk).join("").trim())
     );
 
-    return serializeMarkdownTable(headers, rows);
+    const columns = headerCells.length ? headerCells : fallbackHeaderCells;
+    return serializeMarkdownTable(headers, rows, columns.map(cell => (cell as HTMLElement).style.textAlign));
   };
 
   const walk = (node: Node): string => {
@@ -819,6 +734,7 @@ export function htmlToInlineMarkdown(html: string) {
     if (!(node instanceof HTMLElement)) return "";
 
     const tag = node.tagName.toLowerCase();
+    if (["style", "script", "meta", "title", "noscript", "button"].includes(tag)) return "";
     if (tag === "br") return "\n";
     if (tag === "img") {
       // Prefer the original markdown src stashed on inline images; fall back to the
@@ -838,6 +754,15 @@ export function htmlToInlineMarkdown(html: string) {
       if (!href || !body) return body;
       return `[${body.replace(/\]/g, "\\]")}](${href.replace(/\)/g, "%29")})`;
     }
+    if (tag === "span" && body.trim()) {
+      // Office clipboards often express emphasis as inline CSS. Ignore
+      // inherited editor styles and keep whitespace outside the markers.
+      const { fontWeight, fontStyle } = node.style;
+      const bold = fontWeight === "bold" || Number(fontWeight) >= 600;
+      const italic = fontStyle === "italic";
+      const marker = (bold ? "**" : "") + (italic ? "*" : "");
+      if (marker) return body.replace(body.trim(), value => marker + value + marker);
+    }
     if (tag === "strong" || tag === "b") return body ? `**${body}**` : "";
     if (tag === "em" || tag === "i") return body ? `*${body}*` : "";
     if (tag === "code") return body ? `\`${body.replace(/`/g, "'")}\`` : "";
@@ -846,9 +771,11 @@ export function htmlToInlineMarkdown(html: string) {
     return body;
   };
 
+  if (container instanceof HTMLTableElement) return tableToMarkdown(container);
   return Array.from(container.childNodes)
     .map(walk)
     .join("")
+    .replace(/\u00a0/g, " ")
     .replace(/\u200B/g, "")
     .replace(/\n{3,}/g, "\n\n")
     .trimEnd();
