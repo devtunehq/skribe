@@ -65,17 +65,42 @@ export async function sendToneInterviewMessage(request: ToneInterviewRequest): P
   return payload;
 }
 
-export async function saveDocument(state: DocumentState): Promise<DocumentState> {
-  const response = await fetch("/api/document", {
-    method: "PUT",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      markdown: state.markdown,
-      review: state.review
-    })
+export class DocumentConflictError extends Error {}
+
+export async function saveDocument(state: DocumentState, base: DocumentState, options: {
+  textOnly: boolean; keepalive: boolean; autosave: boolean;
+}): Promise<DocumentState & { revisionState?: RevisionState }> {
+  const saveId = crypto.randomUUID();
+  const body = JSON.stringify({
+    saveId,
+    includeRevisions: true,
+    documentId: state.id,
+    baseUpdatedAt: base.review.updatedAt,
+    baseMarkdownVersion: base.markdownVersion,
+    autosave: options.autosave,
+    markdown: state.markdown,
+    review: options.textOnly ? undefined : state.review
   });
-  if (!response.ok) throw new Error(`Unable to save document: ${response.status}`);
-  return response.json();
+  try {
+    const response = await fetch("/api/document", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      // Browser keepalive has a 64 KiB quota. Ordinary requests still work
+      // for larger drafts while a tab is hidden.
+      keepalive: (options.keepalive || document.hidden) && new Blob([body]).size <= 60 * 1024,
+      body
+    });
+    if (response.status === 409) throw new DocumentConflictError("Document changed");
+    if (!response.ok) throw new Error(`Unable to save document: ${response.status}`);
+    return await response.json();
+  } catch (error) {
+    // A disconnected response does not imply that the rename failed.
+    // Only accept our own completed write, never another writer's base.
+    if (error instanceof DocumentConflictError || options.keepalive) throw error;
+    const latest = await fetchDocument().catch(() => null);
+    if (latest?.lastSaveId === saveId && latest.markdown === state.markdown) return latest;
+    throw error;
+  }
 }
 
 function readFileAsDataUrl(file: File) {
@@ -109,12 +134,14 @@ export async function fetchRevisionHistory(): Promise<RevisionState> {
 }
 
 export async function restoreDocumentRevision(
-  revisionId: string
+  revisionId: string, base: DocumentState
 ): Promise<{ document: DocumentState; revisions: RevisionState }> {
   const response = await fetch("/api/revisions/restore", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ revisionId })
+    body: JSON.stringify({
+      revisionId, documentId: base.id, baseUpdatedAt: base.review.updatedAt, baseMarkdownVersion: base.markdownVersion
+    })
   });
   if (!response.ok) throw new Error(`Unable to restore revision: ${response.status}`);
   return response.json();
@@ -158,11 +185,14 @@ export async function sendAgentMessage(request: AgentMessageRequest): Promise<Do
   return response.json();
 }
 
-export function subscribeToDocumentEvents(onDocument: (state: DocumentState) => void) {
+export function subscribeToDocumentEvents(onDocument: (state: DocumentState) => void, onReconnect: () => void) {
   const source = new EventSource("/api/events");
   // Expose a "stream connected" signal so callers (and e2e tests) can wait for
   // the subscription to be live instead of racing a fixed delay.
+  let connected = false;
   source.addEventListener("open", () => {
+    if (connected) onReconnect();
+    connected = true;
     document.documentElement.dataset.eventsConnected = "true";
   });
   source.addEventListener("document", (event) => {

@@ -17,7 +17,8 @@ import {
   withTableRowRemoved,
   shouldPasteAsMarkdownBlocks,
   spliceMarkdownPaste,
-  updateMarkdownBlock
+  updateMarkdownBlock,
+  updateMarkdownBlockShape
 } from "../src/document.ts";
 import { getMarkdownBlockLineSpans, renderedMarkdownSnippet, visibleMarkdownCharacters } from "../src/markdownRanges.ts";
 
@@ -390,4 +391,87 @@ test("same-type list items stay tight (single newline)", () => {
     { id: "block-1", type: "unordered-list", text: "two" }
   ]);
   assert.equal(md, "- one\n- two\n");
+});
+
+test("block source ranges retain line endings, whitespace and full fences", () => {
+  const raw = ["# Draft", "An opening\r\nline.", "* [x] Done", "> Note", "-----",
+    "| left | right |\r\n| :--- | ---: |\r\n| A | B |", "````ts\r\n```\r\n````", "```\r\nunclosed"];
+  const ranges = [];
+  const markdown = "\r\n" + raw.join("\r\n\r\n");
+  const blocks = parseMarkdownBlocks(markdown, ranges);
+  assert.equal(ranges.length, blocks.length);
+  assert.deepEqual(ranges.map(({ start, end }) => markdown.slice(start, end)), raw);
+});
+
+test("reconciliation of duplicate blocks takes the closest unused match, preferring the earlier tie", () => {
+  const previous = parseMarkdownBlocks("Echo\n\nOther\n\nEcho\n\n# Heading\n\nEcho");
+  const next = parseMarkdownBlocks("Other\n\nEcho\n\n# Heading\n\nEcho\n\nEdited\n\nNew");
+  const result = reconcileBlockIds(previous, next, () => "fresh");
+  assert.deepEqual(result.map(block => block.id), ["block-1", "block-0", "block-3", "block-2", "block-4", "fresh"]);
+});
+
+test("removing a heading marker between adjacent lines keeps three separate paragraphs", () => {
+  const next = updateMarkdownBlockShape("Before\n## Title\nAfter\n", "block-1", { type: "paragraph" });
+  assert.equal(next, "Before\n\nTitle\n\nAfter\n");
+});
+
+test("moving blocks and editing tables preserve untouched source syntax", async () => {
+  const { moveMarkdownBlock, withTableRowAdded, withTableColumnRemoved } = await import("../src/document.ts");
+  const tail = "\r\n\r\n\r\n* one\r\n* two\r\n\r\nTitle  \r\nnext line\r\n";
+  assert.equal(
+    moveMarkdownBlock("First\r\n\r\nSecond" + tail, "block-0", "block-1", "after"),
+    "Second\r\n\r\nFirst" + tail
+  );
+  const table = "| A | B | C |\n| :--- | ---: | :---: |\n| a | b | c |";
+  assert.match(withTableRowAdded(table), /:--- \| ---: \| :---:/);
+  assert.match(withTableColumnRemoved(table, 1), /:--- \| :---:/);
+});
+
+test("incremental parsing agrees with a fresh parse through mixed structural edits", async () => {
+  const { parseEditorSource } = await import("../src/editorSource.ts");
+  let serial = 0;
+  const mint = () => "new-" + serial++;
+  let text = Array.from({ length: 60 }, (_, i) => "Paragraph " + i).join("\r\n\r\n");
+  let source = parseEditorSource(text, null, mint);
+  const edits = [
+    "A\n\nnew",
+    "* list\n- next",
+    "## Heading",
+    "> a\r\n\r\nb",
+    "📝",
+    "| A | B |\n| --- | --- |",
+    "",
+    "same\n\nsame",
+    "\n",
+    "\r\n",
+    "---",
+    "[a](b)",
+    "\n\n",
+    "\u200b",
+    "\n\n```js\ncode\n```\n"
+  ];
+  for (let i = 0; i < 90; i++) {
+    const at = (i * 97 + 20) % text.length;
+    text = text.slice(0, at) + edits[i % edits.length] + text.slice(at + (i % 8));
+    source = parseEditorSource(text, source, mint);
+    const ranges = [];
+    const blocks = parseMarkdownBlocks(text, ranges);
+    assert.deepEqual(source.ranges, ranges);
+    assert.deepEqual(
+      source.blocks.map((block, index) => ({ ...block, id: blocks[index]?.id })),
+      blocks
+    );
+    assert.equal(new Set(source.blocks.map((b) => b.id)).size, blocks.length);
+  }
+});
+
+test("editing a paragraph reuses the rest of a long document", async () => {
+  const { parseEditorSource } = await import("../src/editorSource.ts");
+  const markdown = Array.from({ length: 2000 }, (_, i) => "Paragraph " + i).join("\n\n");
+  const original = parseEditorSource(markdown, null, () => "new");
+  const edited = parseEditorSource(markdown.replace("Paragraph 1000", "Changed"), original, () => "new");
+  assert.equal(edited.blocks[1000].text, "Changed");
+  assert.equal(edited.blocks[1000].id, original.blocks[1000].id);
+  assert.equal(edited.blocks.filter((block, i) => block === original.blocks[i]).length, 1999);
+  assert.equal(edited.markdown.slice(edited.ranges[1999].start), "Paragraph 1999");
 });

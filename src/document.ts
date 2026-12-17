@@ -61,56 +61,41 @@ export function reconcileBlockIds(
   if (previous.length === 0) return parsed;
 
   const used = new Set<number>();
-  const assigned: Array<string | null> = parsed.map(() => null);
+  const assigned: Array<string | undefined> = new Array(parsed.length);
 
-  const nearestUnused = (target: number, eligible: (index: number) => boolean) => {
-    let best = -1;
-    let bestDistance = Number.POSITIVE_INFINITY;
-    for (let index = 0; index < previous.length; index += 1) {
-      if (used.has(index) || !eligible(index)) continue;
-      const distance = Math.abs(index - target);
-      if (distance < bestDistance) {
-        bestDistance = distance;
-        best = index;
-      }
-    }
-    return best;
-  };
-
-  // Pass 1: exact signature match (type/level/marker/language/text), preferring
-  // the previous block closest to this position — handles unchanged and moved
-  // blocks.
-  const previousSignatures = previous.map((block) => markdownBlockSignature(block));
-  parsed.forEach((block, index) => {
-    const signature = markdownBlockSignature(block);
-    const match = nearestUnused(index, (candidate) => previousSignatures[candidate] === signature);
-    if (match >= 0) {
+  // Both inputs are visited in order. For each key, keep a cursor on the
+  // next candidate to the right and a stack of unused ones to the left.
+  // Each position crosses the cursor once, even for thousands of identical
+  // paragraphs. As before, an equal-distance tie goes to the earlier block.
+  function matchBy(key: (block: MarkdownBlock) => string) {
+    const buckets = new Map<string, { positions: number[]; cursor: number; left: number[] }>();
+    previous.forEach((block, index) => {
+      if (used.has(index)) return;
+      const value = key(block);
+      const bucket = buckets.get(value);
+      if (bucket) bucket.positions.push(index);
+      else buckets.set(value, { positions: [index], cursor: 0, left: [] });
+    });
+    parsed.forEach((block, index) => {
+      if (assigned[index] !== undefined) return;
+      const bucket = buckets.get(key(block));
+      if (!bucket) return;
+      const { positions, left } = bucket;
+      while (positions[bucket.cursor] < index) left.push(positions[bucket.cursor++]);
+      const before = left.at(-1);
+      const after = positions[bucket.cursor];
+      if (before === undefined && after === undefined) return;
+      const match = before !== undefined && (after === undefined || index - before <= after - index)
+        ? left.pop()!
+        : positions[bucket.cursor++];
       used.add(match);
       assigned[index] = previous[match].id;
-    }
-  });
+    });
+  }
 
-  // Pass 2: same-type match by nearest position — handles in-place text edits.
-  parsed.forEach((block, index) => {
-    if (assigned[index] !== null) return;
-    const match = nearestUnused(index, (candidate) => previous[candidate].type === block.type);
-    if (match >= 0) {
-      used.add(match);
-      assigned[index] = previous[match].id;
-    }
-  });
-
-  // Pass 3: nearest remaining by position regardless of type — keeps a block's
-  // id when it is reformatted in place (e.g. heading -> paragraph), as long as the
-  // block count is unchanged at that point.
-  parsed.forEach((_block, index) => {
-    if (assigned[index] !== null) return;
-    const match = nearestUnused(index, () => true);
-    if (match >= 0) {
-      used.add(match);
-      assigned[index] = previous[match].id;
-    }
-  });
+  matchBy(markdownBlockSignature);
+  if (used.size < Math.min(previous.length, parsed.length)) matchBy((block) => block.type);
+  if (used.size < Math.min(previous.length, parsed.length)) matchBy(() => "");
 
   // Pass 4: genuinely new blocks get a fresh stable id.
   return parsed.map((block, index) => ({ ...block, id: assigned[index] ?? mintId() }));
@@ -146,131 +131,9 @@ export function buildSelection(markdown: string, selectedText: string): Selectio
   };
 }
 
-export function applySuggestion(markdown: string, original: string, replacement: string) {
-  if (!original) return markdown;
-  if (markdown.includes(replacement)) return markdown;
-
-  const index = markdown.indexOf(original);
-  if (index === -1) {
-    const whitespaceFlexible = original.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
-    const match = markdown.match(new RegExp(whitespaceFlexible));
-    if (match && match.index !== undefined) {
-      return `${markdown.slice(0, match.index)}${replacement}${markdown.slice(match.index + match[0].length)}`;
-    }
-
-    const renderedRange = findRenderedMarkdownRange(markdown, original);
-    if (!renderedRange) return markdown;
-    return `${markdown.slice(0, renderedRange.start)}${replacement}${markdown.slice(renderedRange.end)}`;
-  }
-  return `${markdown.slice(0, index)}${replacement}${markdown.slice(index + original.length)}`;
-}
-
-function findRenderedMarkdownRange(markdown: string, renderedNeedle: string) {
-  const characters = renderedMarkdownCharacters(markdown);
-  const renderedText = characters.map((character) => character.value).join("");
-  const pattern = renderedNeedle
-    .trim()
-    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/\s+/g, "\\s+");
-  if (!pattern) return null;
-
-  const match = renderedText.match(new RegExp(pattern));
-  if (!match || match.index === undefined) return null;
-
-  const firstCharacter = characters[match.index];
-  const lastCharacter = characters[match.index + match[0].length - 1];
-  if (!firstCharacter || !lastCharacter) return null;
-
-  return {
-    start:
-      firstCharacter.linkStart !== undefined && firstCharacter.sourceIndex === firstCharacter.linkLabelStart
-        ? firstCharacter.linkStart
-        : firstCharacter.sourceIndex,
-    end:
-      lastCharacter.linkEnd !== undefined && lastCharacter.sourceIndex === (lastCharacter.linkLabelEnd ?? 0) - 1
-        ? lastCharacter.linkEnd
-        : lastCharacter.sourceIndex + 1
-  };
-}
-
-function renderedMarkdownCharacters(markdown: string) {
-  const characters: Array<{
-    value: string;
-    sourceIndex: number;
-    linkStart?: number;
-    linkEnd?: number;
-    linkLabelStart?: number;
-    linkLabelEnd?: number;
-  }> = [];
-
-  for (let index = 0; index < markdown.length; index += 1) {
-    // Inline images have no rendered text, so contribute no characters — skip the
-    // whole syntax before the link rule can match the "[alt](src)" tail.
-    const imageMatch = markdown.slice(index).match(/^!\[[^\]\n]*\]\([^)\s]+\)/);
-    if (imageMatch) {
-      index += imageMatch[0].length - 1;
-      continue;
-    }
-
-    const linkMatch = markdown.slice(index).match(/^\[([^\]\n]+)\]\(([^)\s]+)\)/);
-    if (linkMatch) {
-      const label = linkMatch[1];
-      const labelStart = index + 1;
-      const labelEnd = labelStart + label.length;
-      const linkEnd = index + linkMatch[0].length;
-      for (let offset = 0; offset < label.length; offset += 1) {
-        characters.push({
-          value: label[offset],
-          sourceIndex: labelStart + offset,
-          linkStart: index,
-          linkEnd,
-          linkLabelStart: labelStart,
-          linkLabelEnd: labelEnd
-        });
-      }
-      index = linkEnd - 1;
-      continue;
-    }
-
-    // An autolink <https://…> renders the URL as its visible text; map its
-    // characters like a link label so the angle brackets don't shift offsets.
-    const autolinkMatch = markdown.slice(index).match(/^<((?:https?|mailto):[^>\s]+)>/);
-    if (autolinkMatch) {
-      const url = autolinkMatch[1];
-      const labelStart = index + 1;
-      const labelEnd = labelStart + url.length;
-      const linkEnd = index + autolinkMatch[0].length;
-      for (let offset = 0; offset < url.length; offset += 1) {
-        characters.push({
-          value: url[offset],
-          sourceIndex: labelStart + offset,
-          linkStart: index,
-          linkEnd,
-          linkLabelStart: labelStart,
-          linkLabelEnd: labelEnd
-        });
-      }
-      index = linkEnd - 1;
-      continue;
-    }
-
-    const twoCharacterMarker = markdown.slice(index, index + 2);
-    if (twoCharacterMarker === "**" || twoCharacterMarker === "__" || twoCharacterMarker === "~~") {
-      index += 1;
-      continue;
-    }
-
-    const character = markdown[index];
-    if (character === "*" || character === "_" || character === "`") continue;
-    characters.push({ value: character, sourceIndex: index });
-  }
-
-  return characters;
-}
-
-export function extractOutline(markdown: string) {
+export function extractOutline(markdown: string, blocks = parseMarkdownBlocks(markdown)) {
   const outline: Array<{ id: string; level: number; title: string }> = [];
-  for (const block of parseMarkdownBlocks(markdown)) {
+  for (const block of blocks) {
     if (block.type !== "heading" || (block.level ?? 1) > 3) continue;
     outline.push({
       id: block.id,
@@ -366,12 +229,27 @@ function serializeMarkdownImage(image: MarkdownImage) {
   return `![${alt}](${src}${title})`;
 }
 
-export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
+export interface BlockSourceRange {
+  start: number;
+  end: number;
+}
+
+// Record original character ranges in the same pass that recognizes blocks.
+// Adjacent blank lines and CRLF belong to the source, outside the edited range.
+export function parseMarkdownBlocks(markdown: string, ranges?: BlockSourceRange[]): MarkdownBlock[] {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   const blocks: MarkdownBlock[] = [];
   let paragraph: string[] = [];
 
-  const pushBlock = (block: MarkdownBlockIdentity) => {
+  const starts = [0];
+  if (ranges) {
+    for (let i = 0; i < markdown.length; i++) {
+      if (markdown[i] === "\n") starts.push(i + 1);
+    }
+  }
+  let index = 0;
+  const pushBlock = (block: MarkdownBlockIdentity, first = index, last = first) => {
+    if (ranges) ranges.push({ start: starts[first], end: starts[last] + lines[last].length });
     blocks.push({
       id: markdownBlockIdFromIndex(blocks.length),
       ...block
@@ -387,11 +265,11 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
     pushBlock({
       type: "paragraph",
       text: paragraph.join("\n").trim()
-    });
+    }, index - paragraph.length, index - 1);
     paragraph = [];
   };
 
-  for (let index = 0; index < lines.length; index += 1) {
+  for (; index < lines.length; index += 1) {
     const line = lines[index];
     const trimmed = line.trim();
 
@@ -403,6 +281,7 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
     const codeFence = trimmed.match(/^(`{3,})(\w+)?/);
     if (codeFence) {
       flushParagraph();
+      const start = index;
       const fenceLength = codeFence[1].length;
       const language = codeFence[2] ?? "";
       const codeLines: string[] = [];
@@ -421,7 +300,7 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
         type: "code",
         text: codeLines.join("\n"),
         language
-      });
+      }, start, Math.min(index, lines.length - 1));
       continue;
     }
 
@@ -437,7 +316,7 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       pushBlock({
         type: "table",
         text: tableLines.join("\n")
-      });
+      }, index - tableLines.length + 1, index);
       continue;
     }
 
@@ -528,7 +407,7 @@ function isListBlockType(type: MarkdownBlockType) {
   return type === "ordered-list" || type === "unordered-list";
 }
 
-function serializeMarkdownBlock(block: MarkdownBlock) {
+export function serializeMarkdownBlock(block: MarkdownBlock) {
   const text = block.text.trimEnd();
   if (block.type === "heading") return `${"#".repeat(block.level ?? 2)} ${text}`;
   // A list block can hold several lines once the user presses Enter inside it
@@ -610,7 +489,8 @@ export function shouldPasteAsMarkdownBlocks(value: string) {
 export function spliceMarkdownPaste(markdown: string, start: number, end: number, insertion: string, blockMode: boolean) {
   const safeStart = clampMarkdownIndex(Math.min(start, end), 0, markdown.length);
   const safeEnd = clampMarkdownIndex(Math.max(start, end), safeStart, markdown.length);
-  const text = blockMode ? normalizeMarkdownPaste(insertion) : insertion.replace(/\r\n/g, "\n");
+  const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
+  const text = (blockMode ? normalizeMarkdownPaste(insertion) : insertion).replace(/\r?\n/g, newline);
   if (!text) return markdown;
 
   if (!blockMode) {
@@ -619,22 +499,55 @@ export function spliceMarkdownPaste(markdown: string, start: number, end: number
 
   const before = markdown.slice(0, safeStart).trimEnd();
   const after = markdown.slice(safeEnd).trimStart();
-  return [before, text.trim(), after].filter(Boolean).join("\n\n").trimEnd().concat("\n");
+  const joined = [before, text.trim(), after].filter(Boolean).join(newline + newline);
+  return after ? joined : joined + newline;
+}
+
+// Replace only the selected source interval. Retain existing gaps except
+// where a list boundary changes (two paragraphs need a blank line).
+export function replaceBlockRange(
+  markdown: string, blocks: MarkdownBlock[], ranges: BlockSourceRange[],
+  first: number, last: number, replacement: MarkdownBlock[]
+) {
+  if (!ranges[first] || !ranges[last]) return markdown;
+  const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
+  const left = blocks[first - 1];
+  const right = blocks[last + 1];
+  const tight = (a: MarkdownBlock, b: MarkdownBlock) => isListBlockType(a.type) && a.type === b.type;
+  let prefix = markdown.slice(0, ranges[first].start);
+  let suffix = markdown.slice(ranges[last].end);
+  if (!replacement.length) {
+    if (!left && !right) return newline;
+    if (right) suffix = markdown.slice(ranges[last + 1].start);
+    else prefix = markdown.slice(0, ranges[first - 1].end);
+    if (left && right && !tight(left, right)) {
+      prefix = markdown.slice(0, ranges[first - 1].end) + newline + newline;
+    }
+  } else {
+    const end = replacement[replacement.length - 1];
+    const needsGap = (a: MarkdownBlock, b: MarkdownBlock, gap: string) =>
+      a.type === "paragraph" && b.type === "paragraph" && gap === newline;
+    if (left && (tight(left, blocks[first]) !== tight(left, replacement[0]) ||
+        needsGap(left, replacement[0], prefix.slice(ranges[first - 1].end)))) {
+      prefix = markdown.slice(0, ranges[first - 1].end) + newline.repeat(tight(left, replacement[0]) ? 1 : 2);
+    }
+    if (right && (tight(blocks[last], right) !== tight(end, right) ||
+        needsGap(end, right, markdown.slice(ranges[last].end, ranges[last + 1].start)))) {
+      suffix = newline.repeat(tight(end, right) ? 1 : 2) + markdown.slice(ranges[last + 1].start);
+    }
+  }
+  const body = serializeMarkdownBlocks(replacement).slice(0, -1).replace(/\n/g, newline);
+  return prefix + body + suffix;
 }
 
 export function updateMarkdownBlock(markdown: string, blockId: string, text: string) {
-  const blocks = parseMarkdownBlocks(markdown);
+  const ranges: BlockSourceRange[] = [];
+  const blocks = parseMarkdownBlocks(markdown, ranges);
   if (blocks.length === 0 && blockId === markdownBlockIdFromIndex(0)) {
     return serializeMarkdownBlocks(text.trim() ? [{ id: blockId, type: "paragraph", text }] : []);
   }
-
-  return serializeMarkdownBlocks(
-    blocks.flatMap((block) => {
-      if (block.id !== blockId) return [block];
-      const nextText = text.trim();
-      return nextText ? [{ ...block, text }] : [];
-    })
-  );
+  const index = blocks.findIndex(block => block.id === blockId);
+  return replaceBlockRange(markdown, blocks, ranges, index, index, text.trim() ? [{ ...blocks[index], text }] : []);
 }
 
 export function updateMarkdownBlockShape(
@@ -642,14 +555,44 @@ export function updateMarkdownBlockShape(
   blockId: string,
   patch: Partial<Pick<MarkdownBlock, "type" | "level" | "marker" | "language" | "checked">>
 ) {
-  const blocks = parseMarkdownBlocks(markdown);
-  return serializeMarkdownBlocks(
-    blocks.map((block) => (block.id === blockId ? { ...block, ...patch } : block))
-  );
+  const ranges: BlockSourceRange[] = [];
+  const blocks = parseMarkdownBlocks(markdown, ranges);
+  const index = blocks.findIndex(block => block.id === blockId);
+  return replaceBlockRange(markdown, blocks, ranges, index, index, [{ ...blocks[index], ...patch }]);
 }
 
 export function deleteMarkdownBlock(markdown: string, blockId: string) {
-  return serializeMarkdownBlocks(parseMarkdownBlocks(markdown).filter((block) => block.id !== blockId));
+  return updateMarkdownBlock(markdown, blockId, "");
+}
+
+// Structural commands preserve original source for surviving nodes.
+// Gaps belong to their neighbours, including mixed line endings and hard breaks.
+export function patchBlockSequence(markdown: string, blocks: MarkdownBlock[], next: MarkdownBlock[]) {
+  const ranges: BlockSourceRange[] = [];
+  parseMarkdownBlocks(markdown, ranges);
+  if (!ranges.length) return serializeMarkdownBlocks(next);
+  if (ranges.length !== blocks.length) throw new Error("Block positions changed");
+  const positions = new Map(blocks.map((block, index) => [block.id, index]));
+  const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
+  let result = markdown.slice(0, ranges[0].start);
+  const tight = (a: MarkdownBlock, b: MarkdownBlock) => isListBlockType(a.type) && a.type === b.type;
+  next.forEach((block, i) => {
+    const index = positions.get(block.id);
+    if (i > 0) {
+      const previous = next[i - 1];
+      const left = positions.get(previous.id);
+      const gapIndex = next.length === blocks.length ? i : index !== undefined && index > 0 ? index :
+        left !== undefined && left + 1 < ranges.length ? left + 1 : 0;
+      const gap = gapIndex ? markdown.slice(ranges[gapIndex - 1].end, ranges[gapIndex].start) : "";
+      const sameBoundary = gapIndex && tight(blocks[gapIndex - 1], blocks[gapIndex]) === tight(previous, block);
+      const needsBreak = previous.type === "paragraph" && block.type === "paragraph" && !/\n\s*\n/.test(gap);
+      result += sameBoundary && !needsBreak ? gap : newline.repeat(tight(previous, block) ? 1 : 2);
+    }
+    result += index !== undefined && block === blocks[index]
+      ? markdown.slice(ranges[index].start, ranges[index].end)
+      : serializeMarkdownBlock(block).replace(/\n/g, newline);
+  });
+  return result + markdown.slice(ranges[ranges.length - 1].end);
 }
 
 export function moveMarkdownBlock(
@@ -665,13 +608,14 @@ export function moveMarkdownBlock(
   const targetIndex = blocks.findIndex((block) => block.id === targetBlockId);
   if (sourceIndex === -1 || targetIndex === -1) return markdown;
 
+  const original = [...blocks];
   const [sourceBlock] = blocks.splice(sourceIndex, 1);
   const adjustedTargetIndex = blocks.findIndex((block) => block.id === targetBlockId);
   if (adjustedTargetIndex === -1) return markdown;
 
   const insertionIndex = placement === "before" ? adjustedTargetIndex : adjustedTargetIndex + 1;
   blocks.splice(insertionIndex, 0, sourceBlock);
-  return serializeMarkdownBlocks(blocks);
+  return patchBlockSequence(markdown, original, blocks);
 }
 
 function escapeTableCell(value: string) {
@@ -719,12 +663,11 @@ export function parseMarkdownTable(markdown: string) {
 // Structure edits on a table's Markdown text. Each parses, transforms the
 // headers/body, and re-serializes; an unparseable string (or an edit that would
 // break the 2-column / header-row minimums Markdown tables require) is returned
-// unchanged. Column alignment is not preserved — serializeMarkdownTable already
-// drops it on every edit, so these match that existing behaviour.
+// unchanged. Keep the surviving columns’ alignment markers.
 export function withTableColumnAdded(markdown: string) {
   const table = parseMarkdownTable(markdown);
   if (!table) return markdown;
-  return serializeMarkdownTable([...table.headers, ""], table.rows.map((row) => [...row, ""]));
+  return serializeMarkdownTable([...table.headers, ""], table.rows.map((row) => [...row, ""]), table.alignments);
 }
 
 export function withTableColumnRemoved(markdown: string, columnIndex: number) {
@@ -732,14 +675,14 @@ export function withTableColumnRemoved(markdown: string, columnIndex: number) {
   // A Markdown table needs at least two columns, so refuse to drop below that.
   if (!table || table.headers.length <= 2) return markdown;
   const dropColumn = (row: string[]) => row.filter((_, index) => index !== columnIndex);
-  return serializeMarkdownTable(dropColumn(table.headers), table.rows.map(dropColumn));
+  return serializeMarkdownTable(dropColumn(table.headers), table.rows.map(dropColumn), dropColumn(table.alignments));
 }
 
 export function withTableRowAdded(markdown: string) {
   const table = parseMarkdownTable(markdown);
   if (!table) return markdown;
   const emptyRow = Array.from({ length: table.headers.length }, () => "");
-  return serializeMarkdownTable(table.headers, [...table.rows, emptyRow]);
+  return serializeMarkdownTable(table.headers, [...table.rows, emptyRow], table.alignments);
 }
 
 export function withTableRowRemoved(markdown: string, rowIndex: number) {
@@ -748,15 +691,16 @@ export function withTableRowRemoved(markdown: string, rowIndex: number) {
   // at least one body row: a header-only table renders a synthetic placeholder row
   // that the live-save would serialize back, silently undoing the delete.
   if (!table || table.rows.length <= 1) return markdown;
-  return serializeMarkdownTable(table.headers, table.rows.filter((_, index) => index !== rowIndex));
+  return serializeMarkdownTable(table.headers, table.rows.filter((_, index) => index !== rowIndex), table.alignments);
 }
 
-export function serializeMarkdownTable(headers: string[], rows: string[][]) {
+export function serializeMarkdownTable(headers: string[], rows: string[][], alignments: string[] = []) {
   const normalizedRows = normalizeTableRows([headers, ...rows]);
   const width = normalizedRows[0]?.length ?? 2;
   const header = normalizedRows[0] ?? Array.from({ length: width }, () => "");
   const bodyRows = normalizedRows.slice(1);
-  const separator = Array.from({ length: width }, () => "---");
+  const separator = Array.from({ length: width }, (_, i) =>
+    alignments[i] === "center" ? ":---:" : alignments[i] === "left" ? ":---" : alignments[i] === "right" ? "---:" : "---");
   const serializeRow = (row: string[]) => `| ${row.map(escapeTableCell).join(" | ")} |`;
 
   return [serializeRow(header), serializeRow(separator), ...bodyRows.map(serializeRow)].join("\n");
@@ -765,7 +709,10 @@ export function serializeMarkdownTable(headers: string[], rows: string[][]) {
 export function htmlToInlineMarkdown(html: string) {
   const container = document.createElement("div");
   container.innerHTML = html;
+  return elementToInlineMarkdown(container);
+}
 
+export function elementToInlineMarkdown(container: HTMLElement) {
   const tableToMarkdown = (table: HTMLTableElement) => {
     const headerCells = Array.from(table.querySelectorAll("thead tr:first-child th, thead tr:first-child td"));
     const fallbackHeaderCells = Array.from(table.querySelectorAll("tr:first-child th, tr:first-child td"));
@@ -778,7 +725,8 @@ export function htmlToInlineMarkdown(html: string) {
       Array.from(row.querySelectorAll("th, td")).map((cell) => Array.from(cell.childNodes).map(walk).join("").trim())
     );
 
-    return serializeMarkdownTable(headers, rows);
+    const columns = headerCells.length ? headerCells : fallbackHeaderCells;
+    return serializeMarkdownTable(headers, rows, columns.map(cell => (cell as HTMLElement).style.textAlign));
   };
 
   const walk = (node: Node): string => {
@@ -786,6 +734,7 @@ export function htmlToInlineMarkdown(html: string) {
     if (!(node instanceof HTMLElement)) return "";
 
     const tag = node.tagName.toLowerCase();
+    if (["style", "script", "meta", "title", "noscript", "button"].includes(tag)) return "";
     if (tag === "br") return "\n";
     if (tag === "img") {
       // Prefer the original markdown src stashed on inline images; fall back to the
@@ -805,6 +754,15 @@ export function htmlToInlineMarkdown(html: string) {
       if (!href || !body) return body;
       return `[${body.replace(/\]/g, "\\]")}](${href.replace(/\)/g, "%29")})`;
     }
+    if (tag === "span" && body.trim()) {
+      // Office clipboards often express emphasis as inline CSS. Ignore
+      // inherited editor styles and keep whitespace outside the markers.
+      const { fontWeight, fontStyle } = node.style;
+      const bold = fontWeight === "bold" || Number(fontWeight) >= 600;
+      const italic = fontStyle === "italic";
+      const marker = (bold ? "**" : "") + (italic ? "*" : "");
+      if (marker) return body.replace(body.trim(), value => marker + value + marker);
+    }
     if (tag === "strong" || tag === "b") return body ? `**${body}**` : "";
     if (tag === "em" || tag === "i") return body ? `*${body}*` : "";
     if (tag === "code") return body ? `\`${body.replace(/`/g, "'")}\`` : "";
@@ -813,9 +771,11 @@ export function htmlToInlineMarkdown(html: string) {
     return body;
   };
 
+  if (container instanceof HTMLTableElement) return tableToMarkdown(container);
   return Array.from(container.childNodes)
     .map(walk)
     .join("")
+    .replace(/\u00a0/g, " ")
     .replace(/\u200B/g, "")
     .replace(/\n{3,}/g, "\n\n")
     .trimEnd();

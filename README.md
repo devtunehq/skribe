@@ -195,6 +195,16 @@ skribe export --out clean.md          # active Skribe document -> clean.md
 skribe export ~/draft.md --out clean.md  # ~/draft.md -> clean.md
 ```
 
+## Saving and recovery
+
+Skribe saves after a short pause. Each autosave updates the file on disk. The revision list groups consecutive text autosaves for up to 30 seconds. Press Ctrl+S or Cmd+S to save immediately. Wait for **Saved** before switching files or closing the tab. If saving fails, keep the tab open, export the Markdown and retry the save. Skribe retries temporary failures automatically and on reconnect. You can also click **Error** to retry.
+
+While you edit, Skribe keeps a temporary Markdown copy in your browser’s local storage, keyed by file path and tab. It records the first edit immediately, then stores changes to the edited passage. A successful save clears that tab’s copy. If the app closes before saving, reopen the file in the same browser profile at the same address and port. When a copy differs from the opened file, you can preview it, download a separate copy or restore it as a new revision. If there are multiple copies, the newest appears first. **Later** keeps it for the next opening. **Discard** deletes the browser copy. Comments, chat and settings are outside this recovery copy.
+
+Undo and redo affect your writing. They leave chat and review history intact. Declining a pending suggestion leaves your writing alone. If a proposed change overlaps your edits, Skribe leaves the decision open so you can review the passage.
+
+Skribe watches for external changes and checks the file again before replacing it. Loading another writer’s changes clears your local undo history. On a conflict, export your work and reload to see the file on disk. Compare both versions before restoring. Browser storage can be unavailable, full or cleared, and an abrupt shutdown can interrupt a write. Keep independent backups for important work.
+
 ## Opening Multiple Documents
 
 Skribe runs one local app instance and keeps one document open at a time.
@@ -211,7 +221,7 @@ If Skribe is already running, another command hands the new file to the existing
 skribe ~/draft-two.md
 ```
 
-The existing browser tab switches to `draft-two.md`, and the second terminal command exits after printing the running app URL. The previous document is saved before the switch, and each Markdown file keeps its own comments, chat, proposals, revisions, and agent session sidecar state.
+The existing browser tab switches to `draft-two.md`, and the second terminal command exits after printing the running app URL. Each Markdown file keeps its own comments, chat, proposals, revisions, and agent session sidecar state. If the browser still has unsaved edits when the server switches, it keeps the old draft available to export and warns you to reload.
 
 If an agent turn is running, Skribe will not switch documents until that turn finishes. This prevents an agent response from being applied to the wrong draft.
 
@@ -220,6 +230,10 @@ If port `4327` is already used by another app, Skribe prints a clear port confli
 ```bash
 PORT=4330 skribe ~/draft.md
 ```
+
+## Editor design
+
+The [design system](docs/design-system.md) covers tokens, themes, typography, controls and responsive layouts. The [Paper Code Mode source](docs/paper/README.md) recreates the desktop workspace and sample manuscript.
 
 ## Run From Source
 
@@ -463,7 +477,10 @@ Validation:
 npm test
 npm run typecheck
 npm run build
+npm run test:e2e
 ```
+
+With Chromium installed, run `node scripts/bench-editor.mjs 2000 100` after building to measure typing, Backspace and Enter in 2,000 paragraphs with 100 comments. The benchmark checks the final Markdown on disk. Use the same machine and browser for comparisons. The timings measure browser commands and exclude the wait for the next paint.
 
 ## Project Status
 

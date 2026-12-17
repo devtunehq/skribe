@@ -1,5 +1,9 @@
 import React, { use, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { MultiFileDiff } from "@pierre/diffs/react";
+import { DraftRecoveryDialog } from "./DraftRecoveryDialog";
+import {
+  discardCopy, draftKey, forgetDraft, markWriterActive, rememberDraft, type RecoveryCopy
+} from "./draftRecovery";
 import {
   Bold,
   Check,
@@ -46,6 +50,7 @@ import {
   X
 } from "lucide-react";
 import {
+  DocumentConflictError,
   fetchAppSettings,
   fetchAgentSkills,
   fetchAgentRuntimes,
@@ -78,8 +83,9 @@ import {
   providerSelectValue as resolveProviderSelectValue,
   selectedRuntimeDisplayLabel
 } from "./agentRuntimeState";
+import { parseEditorSource } from "./editorSource";
+import type { BlockSourceRange, MarkdownBlock } from "./document";
 import {
-  applySuggestion,
   buildSelection,
   deleteMarkdownBlock,
   extractOutline,
@@ -89,6 +95,7 @@ import {
   titleFromMarkdown,
   wordCount,
   htmlToInlineMarkdown,
+  elementToInlineMarkdown,
   isThematicBreak,
   looksLikeMarkdownPaste,
   markdownBlockIdFromIndex,
@@ -96,9 +103,10 @@ import {
   parseMarkdownTable,
   parseMarkdownImage,
   parseMarkdownBlocks,
-  reconcileBlockIds,
+  replaceBlockRange,
   moveMarkdownBlock,
-  serializeMarkdownBlocks,
+  serializeMarkdownBlock,
+  patchBlockSequence,
   shouldPasteAsMarkdownBlocks,
   spliceMarkdownPaste,
   updateMarkdownBlock,
@@ -121,6 +129,8 @@ import type { InlineProposalChange, InlineProposalReview, ProposalChangeBlock } 
 import {
   clamp,
   getMarkdownBlockLineSpans,
+  sourceOffset,
+  blockOffset,
   markdownOffsetFromPlainOffset,
   markdownRangeFromPlainRange,
   renderedMarkdownSnippet,
@@ -210,27 +220,36 @@ type SelectionDragState = {
   draft: SelectionDraft | null;
   isSelecting: boolean;
 };
-type HistorySnapshot = Pick<DocumentState, "markdown" | "review">;
+type HistorySnapshot = Pick<DocumentState, "markdown">;
 
 function snapshotFromState(state: DocumentState): HistorySnapshot {
-  return {
-    markdown: state.markdown,
-    review: structuredClone(state.review)
-  };
+  return { markdown: state.markdown };
 }
 
-function comparableReviewPayload(review: DocumentState["review"]) {
-  const { updatedAt: _updatedAt, ...payload } = review;
-  return JSON.stringify(payload);
+function snapshotsMatch(left: HistorySnapshot | undefined, right: HistorySnapshot) {
+  return left?.markdown === right.markdown;
 }
 
-function snapshotsMatch(left: HistorySnapshot | null | undefined, right: HistorySnapshot | null | undefined) {
-  return Boolean(
-    left &&
-      right &&
-      left.markdown === right.markdown &&
-      comparableReviewPayload(left.review) === comparableReviewPayload(right.review)
-  );
+// Placeholder lines are transient caret targets. Preserve literal invisible
+// characters inside normal text and fenced code.
+function diskText(markdown: string) {
+  if (!markdown.includes("\u200b")) return markdown;
+  const ranges: BlockSourceRange[] = [];
+  const blocks = parseMarkdownBlocks(markdown, ranges);
+  let output = "";
+  let cursor = 0;
+  blocks.forEach((block, i) => {
+    if (block.type === "code" || block.text !== "\u200b") return;
+    const { start, end } = ranges[i];
+    output += markdown.slice(cursor, start) + markdown.slice(start, end).replace("\u200b", "");
+    cursor = end;
+  });
+  return output + markdown.slice(cursor);
+}
+
+function sameReview(a: DocumentState["review"], b: DocumentState["review"]) {
+  return a.title === b.title && a.threads === b.threads && a.proposals === b.proposals &&
+    a.chat === b.chat && a.contextLedger === b.contextLedger && a.settings === b.settings;
 }
 
 function popDistinctSnapshot(stack: HistorySnapshot[], current: HistorySnapshot) {
@@ -286,8 +305,7 @@ function codeBlockInnerHtml(text: string) {
 
 function blockNodeToMarkdown(node: HTMLElement, blockType?: string) {
   if (blockType === "code") return editableCodeNodeToText(node);
-  const html = blockType === "table" ? node.outerHTML : node.innerHTML;
-  return htmlToInlineMarkdown(html.replace(/\u00a0/g, " ").trimEnd());
+  return elementToInlineMarkdown(node);
 }
 
 function getFloatingToolbarPosition(range: Range): FloatingToolbarState | null {
@@ -764,8 +782,8 @@ function buildSelectionFromCanvasRange(
 
   const startPlainOffset = plainOffsetInEditableBlock(startBlockNode, range.startContainer, range.startOffset);
   const endPlainOffset = plainOffsetInEditableBlock(endBlockNode, range.endContainer, range.endOffset);
-  const start = startSpan.textStart + markdownOffsetFromPlainOffset(startBlock.text, startPlainOffset, "start");
-  const end = endSpan.textStart + markdownOffsetFromPlainOffset(endBlock.text, endPlainOffset, "end");
+  const start = sourceOffset(markdown, startSpan.textStart, markdownOffsetFromPlainOffset(startBlock.text, startPlainOffset, "start"));
+  const end = sourceOffset(markdown, endSpan.textStart, markdownOffsetFromPlainOffset(endBlock.text, endPlainOffset, "end"));
   if (end <= start) return null;
 
   const exact = range.toString().replace(/\s+/g, " ").trim();
@@ -1060,7 +1078,13 @@ function useSkribeController() {
   const blockRefs = useRef<Record<string, HTMLElement | null>>({});
   const pendingCaretRef = useRef<{ index: number; offset: number } | null>(null);
   const blockIdCounterRef = useRef(0);
-  const reconciledBlocksRef = useRef<ReturnType<typeof parseMarkdownBlocks>>([]);
+  const reconciledBlocksRef = useRef<MarkdownBlock[]>([]);
+  const renderedSourceRef = useRef<{
+    markdown: string; ranges: BlockSourceRange[]; blocks: MarkdownBlock[]; byId: Map<string, number>;
+    placeholders: number[]; crlf: boolean;
+  } | null>(null);
+  // Includes edits already saved quietly while the browser still owns focus.
+  const [dirtyBlocks] = useState(() => new Set<string>());
   const selectionRangeRef = useRef<Range | null>(null);
   const selectionDragRef = useRef<SelectionDragState | null>(null);
   const customSelectionActiveRef = useRef(false);
@@ -1070,6 +1094,19 @@ function useSkribeController() {
   const saveTimerRef = useRef<number | null>(null);
   const liveEditTimerRef = useRef<number | null>(null);
   const stateEpochRef = useRef(0);
+  const committed = useRef<DocumentState | null>(null);
+  const reviewDirty = useRef(false);
+  const composing = useRef(false);
+  const retryCount = useRef(0);
+  const retryTimer = useRef<number | undefined>(undefined);
+  const cancelRetry = useCallback(() => window.clearTimeout(retryTimer.current), []);
+  const conflict = useRef(false);
+  const [saveWarning, setSaveWarning] = useState("");
+  const pendingSave = useRef(false);
+  const writing = useRef<Promise<void> | null>(null);
+  const restoringCopy = useRef<RecoveryCopy | null>(null);
+  const serializationFailed = useRef(false);
+  useEffect(() => markWriterActive(), []);
   const stateRef = useRef<DocumentState | null>(null);
   const saveRef = useRef<SaveState>("loading");
   const undoStackRef = useRef<HistorySnapshot[]>([]);
@@ -1087,19 +1124,25 @@ function useSkribeController() {
   // its array position. Used for rendering and by handlers that resolve a block
   // from a DOM data-block-id. (Pure document.ts mutators still match positional
   // ids; translate with positionalBlockId at those boundaries.)
-  const blocksForMarkdown = useCallback(
-    (markdown: string) => reconcileBlockIds(reconciledBlocksRef.current, parseMarkdownBlocks(markdown), mintBlockId),
-    [mintBlockId]
-  );
+  const blocksForMarkdown = useCallback((markdown: string) => {
+    if (renderedSourceRef.current?.markdown === markdown) return reconciledBlocksRef.current;
+    return parseEditorSource(markdown, renderedSourceRef.current, mintBlockId).blocks;
+  }, [mintBlockId]);
 
-  const reconciledBlocks = useMemo(
-    () => blocksForMarkdown(documentState?.markdown ?? ""),
-    [blocksForMarkdown, documentState?.markdown]
-  );
+  const { blocks: reconciledBlocks, source } = useMemo(() => {
+    const markdown = documentState?.markdown ?? "";
+    const previous = documentState?.id === stateRef.current?.id ? renderedSourceRef.current : null;
+    const { blocks, ranges } = parseEditorSource(markdown, previous, mintBlockId);
+    const byId = new Map(blocks.map((block, i) => [block.id, i]));
+    const placeholders = blocks.flatMap((block, i) => block.text === "\u200b" ? [i] : []);
+    return { blocks, source: { markdown, blocks, ranges, byId, placeholders, crlf: markdown.includes("\r\n") } };
+  }, [documentState?.id, documentState?.markdown, mintBlockId]);
 
   useLayoutEffect(() => {
     reconciledBlocksRef.current = reconciledBlocks;
-  }, [reconciledBlocks]);
+    renderedSourceRef.current = source;
+    dirtyBlocks.clear();
+  }, [dirtyBlocks, reconciledBlocks, source]);
 
   const positionalBlockId = useCallback(
     (markdown: string, stableId: string) => {
@@ -1140,8 +1183,12 @@ function useSkribeController() {
       setSaveState("saving");
       try {
         const updated = await updateAgentConfig(nextConfig);
-        stateRef.current = updated.document;
-        setDocumentState(updated.document);
+        // Runtime settings can return while a new edit is waiting to save.
+        // Only the session belongs to this response.
+        if (stateRef.current?.id === updated.document.id && stateRef.current) {
+          stateRef.current = { ...stateRef.current, agentSession: updated.document.agentSession };
+          setDocumentState((state) => state && { ...state, agentSession: updated.document.agentSession });
+        }
         setAgentRuntimeConfig(updated.config);
         setAgentModelDraft(agentModelDraftFromConfiguredModel(updated.config.configuredModel));
         if (updated.settings) {
@@ -1149,7 +1196,7 @@ function useSkribeController() {
           setAppSettings(savedSettings);
           setSettingsDraft(savedSettings);
         }
-        setSaveState("saved");
+        if (!pendingSave.current && !liveEditTimerRef.current && !serializationFailed.current) setSaveState("saved");
       } catch {
         setSaveState("error");
       }
@@ -1196,7 +1243,8 @@ function useSkribeController() {
         // The initial fetch can resolve after the writer has already started
         // editing (e.g. pressed Enter to split a block); don't let the on-disk
         // document clobber a newer in-progress edit. Mirrors handleRemoteDocument.
-        if (!isOlderDocument(loaded, stateRef.current)) {
+        if (!stateRef.current) {
+          committed.current = loaded;
           stateRef.current = loaded;
           setDocumentState(loaded);
         }
@@ -1205,7 +1253,7 @@ function useSkribeController() {
         setAgentRuntimeConfig(runtimeConfig);
         setAgentModelDraft(agentModelDraftFromConfiguredModel(runtimeConfig.configuredModel));
         if (!loadedSettings.toneOfVoiceSetupComplete) setFirstRunStep("agent");
-        setSaveState("saved");
+        if (!pendingSave.current && !liveEditTimerRef.current && !serializationFailed.current) setSaveState("saved");
       })
       .catch(() => setSaveState("error"));
   }, [
@@ -1246,14 +1294,53 @@ function useSkribeController() {
     (remote: DocumentState) => {
       const current = stateRef.current;
       const switchedDocument = Boolean(current && remote.id !== current.id);
-      if (isOlderDocument(remote, current)) return;
-      const shouldSkipRender = switchedDocument ? false : shouldAvoidDocumentRenderWhileEditing(remote);
+      if (serializationFailed.current) return;
+      // A CLI handoff can arrive before the browser has had time to save.
+      // Keep the old draft available for export instead of discarding it.
+      if (switchedDocument && (liveEditTimerRef.current || pendingSave.current || composing.current)) {
+        setSaveState("error");
+        setSaveWarning("File changed. Export your unsaved draft before reloading.");
+        return;
+      }
+      if (isOlderDocument(remote, committed.current)) return;
+      const base = committed.current;
+      const editing = pendingSave.current || liveEditTimerRef.current || composing.current;
+      if (current && base && !switchedDocument) {
+        if (editing) {
+          // Only the HTTP acknowledgement advances an in-flight text write.
+          // A session event can echo the old draft during this interval.
+          if (remote.markdownVersion !== base.markdownVersion || reviewDirty.current) return;
+          committed.current = remote;
+          stateRef.current = { ...current, review: remote.review, agentSession: remote.agentSession };
+          setDocumentState(state => state && { ...state, review: remote.review, agentSession: remote.agentSession });
+          return;
+        }
+        if (remote.markdownVersion !== base.markdownVersion) {
+          // A snapshot is valid only on this writer's own branch of history.
+          undoStackRef.current = [];
+          redoStackRef.current = [];
+          liveEditHistoryActiveRef.current = false;
+        } else if (diskText(current.markdown) === remote.markdown && current.markdown !== remote.markdown) {
+          remote = { ...remote, markdown: current.markdown };
+        }
+      }
+      committed.current = remote;
+      const shouldSkipRender = !switchedDocument && shouldAvoidDocumentRenderWhileEditing(remote);
       if (switchedDocument) {
         clearPendingEditTimers();
+        cancelRetry();
+        reviewDirty.current = false;
+        conflict.current = false;
+        setSaveWarning("");
+        pendingSave.current = false;
         // Drop the previous document's reconciled blocks so the new document's
         // blocks aren't reconciled against stale ids (which could reuse React
         // keys/refs across documents and surface stale contentEditable DOM).
         reconciledBlocksRef.current = [];
+        renderedSourceRef.current = null;
+        dirtyBlocks.clear();
+        pendingCaretRef.current = null;
+        liveEditHistoryActiveRef.current = false;
         blockIdCounterRef.current = 0;
         undoStackRef.current = [];
         redoStackRef.current = [];
@@ -1281,17 +1368,21 @@ function useSkribeController() {
         // markdown instead of staying stale until the next click. (Switched
         // documents already cleared every block reset key above.)
         if (!switchedDocument && previousMarkdown !== undefined && remote.markdown !== previousMarkdown) {
-          resetRenderedEditableBlocks(remote.markdown);
+          resetRenderedEditableBlocks();
         }
         setDocumentState(remote);
+      } else if (current && remote.review.updatedAt !== current.review.updatedAt) {
+        setDocumentState(state => state && { ...state, review: remote.review, agentSession: remote.agentSession });
       }
       if (remote.agentSession) {
         setAgentRuntimeConfig((current) => mergeRuntimeConfigFromSession(current, remote.agentSession));
       }
-      if (saveRef.current !== "saving") setSaveState("saved");
+      if (switchedDocument || (saveRef.current !== "saving" && !pendingSave.current)) setSaveState("saved");
     },
     [
+      cancelRetry,
       clearPendingEditTimers,
+      dirtyBlocks,
       refreshRevisions,
       setActiveBlockId,
       setActiveThreadId,
@@ -1309,14 +1400,11 @@ function useSkribeController() {
     ]
   );
 
-  useEffect(() => subscribeToDocumentEvents(handleRemoteDocument), [handleRemoteDocument]);
+  useEffect(() => subscribeToDocumentEvents(handleRemoteDocument, () => {
+    if (pendingSave.current && !conflict.current && !writing.current) void flushRef.current();
+  }), [handleRemoteDocument]);
 
-  // After a structural edit remounts blocks (e.g. splitting a list item with
-  // Enter), move the caret into the freshly rendered target block. We keep the
-  // request pending and re-apply it on later re-renders (the post-commit save
-  // can otherwise blur the empty new item) until the writer actually types —
-  // `scheduleLiveCanvasCommit` clears it. We never reset the caret while the
-  // block already holds focus, so this can't fight active typing.
+  // Place the caret before painting a structural edit.
   useLayoutEffect(() => {
     applyPendingCaret();
   }, [documentState, blockResetKeys]);
@@ -1337,7 +1425,7 @@ function useSkribeController() {
     return () => window.removeEventListener("resize", reposition);
   }, [setFloatingToolbar]);
 
-  const outline = useMemo(() => extractOutline(documentState?.markdown ?? ""), [documentState?.markdown]);
+  const outline = useMemo(() => extractOutline(documentState?.markdown ?? "", reconciledBlocks), [documentState?.markdown, reconciledBlocks]);
   const words = useMemo(() => wordCount(documentState?.markdown ?? ""), [documentState?.markdown]);
   const threads = documentState?.review.threads ?? emptyThreads;
   const showResolvedThreads = appSettings.showResolvedThreads;
@@ -1353,14 +1441,15 @@ function useSkribeController() {
         .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)),
     [proposals]
   );
+  const visibleMarkdown = documentState?.markdown;
   const activeInlineProposal = useMemo(() => {
-    if (!documentState) return null;
+    if (visibleMarkdown === undefined) return null;
     for (const proposal of reviewableProposals) {
-      const review = buildInlineProposalReview(proposal, documentState.markdown);
+      const review = buildInlineProposalReview(proposal, visibleMarkdown);
       if (review.changes.some((change) => !change.decision)) return review;
     }
     return null;
-  }, [documentState, reviewableProposals]);
+  }, [visibleMarkdown, reviewableProposals]);
   const contextLedger = documentState?.review.contextLedger ?? [];
   const activeThread = visibleThreads.find((thread) => thread.id === activeThreadId) ?? visibleThreads[0] ?? null;
   const openThreadCount = openThreads(threads).length;
@@ -1573,15 +1662,17 @@ function useSkribeController() {
       ...liveState,
       markdown: target.markdown,
       review: {
-        ...structuredClone(target.review),
+        ...liveState.review,
         updatedAt: nowIso()
       }
     };
     // Undo/redo restores markdown out-of-band; force the contentEditable blocks
     // to remount so the live DOM reflects the restored document.
-    resetRenderedEditableBlocks(next.markdown);
+    resetRenderedEditableBlocks();
+    if (liveEditTimerRef.current) window.clearTimeout(liveEditTimerRef.current);
+    liveEditTimerRef.current = null;
     setDocumentState(next);
-    queueDocumentSave(next, { renderSavedState: true });
+    queueDocumentSave(next);
     historyRestoreRef.current = false;
     clearEditorInteractionState();
     return true;
@@ -1592,7 +1683,9 @@ function useSkribeController() {
     let markdown = state.markdown;
     try {
       markdown = serializeCanvasMarkdown(state.markdown);
+      serializationFailed.current = false;
     } catch (error) {
+      serializationFailed.current = true;
       console.error("Unable to serialize editor contents", error);
       setSaveState("error");
       return state;
@@ -1611,99 +1704,80 @@ function useSkribeController() {
   }
 
   function stateWithPendingLiveCanvasEdit(state: DocumentState) {
-    return liveEditHistoryActiveRef.current || liveEditTimerRef.current !== null ? stateWithLiveCanvasEdit(state) : state;
+    return liveEditHistoryActiveRef.current || liveEditTimerRef.current !== null || serializationFailed.current
+      ? stateWithLiveCanvasEdit(state) : state;
   }
 
-  function visibleEditableShells() {
-    return Array.from(canvasRef.current?.querySelectorAll<HTMLElement>(".editable-document [data-block-shell]") ?? []);
-  }
-
-  function serializeVisibleCanvasMarkdown(markdown: string) {
-    const shells = visibleEditableShells();
-    if (shells.length === 0) return null;
-
-    const sourceBlocks = blocksForMarkdown(markdown);
-    const renderedState = documentState;
-    const renderedMarkdown = renderedState && renderedState.id === stateRef.current?.id ? renderedState.markdown : null;
-    const renderedBlocks = renderedMarkdown ? blocksForMarkdown(renderedMarkdown) : [];
-    const blocksById = new Map<string, ReturnType<typeof parseMarkdownBlocks>[number]>();
-    [...sourceBlocks, ...renderedBlocks].forEach((block) => blocksById.set(block.id, block));
-
-    const blocks = shells.flatMap((shell) => {
-      const blockId = shell.dataset.blockShell;
-      if (!blockId) return [];
-
-      const sourceBlock = blocksById.get(blockId) ?? {
-        id: blockId,
-        type: "paragraph" as const,
-        text: ""
-      };
-
-      if (isVoidBlockType(sourceBlock.type)) return [sourceBlock];
-
-      const node = shell.querySelector<HTMLElement>("[data-block-id]");
-      if (!node) return [sourceBlock];
-
-      const text = blockNodeToMarkdown(node, sourceBlock.type);
-      if (text.trim()) return [{ ...sourceBlock, text }];
-      // A code block is a deliberate structural block: keep it even when empty (its
-      // contentEditable can read back as "" or a placeholder-<br> "\n") so it isn't
-      // dropped on a live-save or mid-conversion, which would shift the next block
-      // up into its place. An empty fenced block round-trips as text "" — no
-      // sentinel, so no hidden character ends up inside the fences.
-      if (sourceBlock.type === "code") return [{ ...sourceBlock, text: "" }];
-      // Keep an empty block while the caret is inside it — e.g. a block just
-      // created with Enter that the writer is about to fill in. Lists round-trip
-      // empty as "- "; other empty blocks need a zero-width-space sentinel so the
-      // block survives re-parsing. Empty blocks are dropped once focus leaves them.
-      if (node === document.activeElement || node.contains(document.activeElement)) {
-        return [{ ...sourceBlock, text: "\u200b" }];
-      }
-      return [];
-    });
-
-    return serializeMarkdownBlocks(blocks);
-  }
-
-  function serializeCanvasMarkdown(markdown: string) {
-    const visibleMarkdown = serializeVisibleCanvasMarkdown(markdown);
-    if (visibleMarkdown !== null) return visibleMarkdown;
-
-    const blocks = blocksForMarkdown(markdown);
-    if (blocks.length === 0) {
-      const emptyBlockId = markdownBlockIdFromIndex(0);
-      const node = blockRefs.current[emptyBlockId];
-      const text = node ? blockNodeToMarkdown(node, "paragraph") : "";
-      return serializeMarkdownBlocks(text.trim() ? [{ id: emptyBlockId, type: "paragraph", text }] : []);
+  // Always patch the source the DOM was rendered from. A quiet save may
+  // already contain some edits, or even parse into a different block count.
+  // Reading untouched nodes would lose source-only syntax such as table
+  // alignment, list markers and autolinks, as well as costing a DOM walk.
+  function serializeCanvasMarkdown(markdown: string, caretBlock?: HTMLElement | null, backup?: DocumentState) {
+    const source = renderedSourceRef.current;
+    if (!source) return markdown;
+    const blocks = reconciledBlocksRef.current;
+    if (!blocks.length) {
+      const node = blockRefs.current[markdownBlockIdFromIndex(0)];
+      if (!node || (!dirtyBlocks.size && !caretBlock)) return markdown;
+      const text = blockNodeToMarkdown(node);
+      const value = text.trim() ? text + "\n" : "";
+      if (backup) backUp(backup, value);
+      return value;
     }
 
-    return serializeMarkdownBlocks(
-      blocks.flatMap((block) => {
-        if (isVoidBlockType(block.type)) return [block];
-        const node = blockRefs.current[block.id];
-        if (!node) return [block];
-        const text = blockNodeToMarkdown(node, block.type);
-        if (text.trim()) return [{ ...block, text }];
-        // Keep an empty code block (structural) rather than dropping it; text "" so
-        // the fence round-trips without a hidden sentinel character inside it.
-        if (block.type === "code") return [{ ...block, text: "" }];
-        return [];
-      })
-    );
+    const changed = new Set(source.placeholders);
+    for (const id of dirtyBlocks) {
+      const index = source.byId.get(id);
+      if (index !== undefined) changed.add(index);
+    }
+    const caretIndex = source.byId.get(caretBlock?.dataset.blockId ?? "");
+    if (caretIndex !== undefined) changed.add(caretIndex);
+
+    let result = "";
+    let offset = 0;
+    let first = source.markdown.length;
+    for (const index of Array.from(changed).toSorted((a, b) => a - b)) {
+      const block = blocks[index];
+      if (isVoidBlockType(block.type)) continue;
+      const node = blockRefs.current[block.id];
+      if (!node) continue;
+      const text = blockNodeToMarkdown(node, block.type);
+      let replacement: string;
+      if (text.trim() || block.type === "code") {
+        replacement = serializeMarkdownBlock({ ...block, text: text.trim() ? text : "" });
+      } else if (node === document.activeElement || node.contains(document.activeElement)) {
+        replacement = serializeMarkdownBlock({ ...block, text: "\u200b" });
+      } else {
+        replacement = "";
+      }
+      const { start, end } = source.ranges[index];
+      if (!offset) first = start;
+      if (source.crlf) replacement = replacement.replace(/\n/g, "\r\n");
+      if (offset) result += source.markdown.slice(offset, start);
+      result += replacement;
+      offset = end;
+    }
+    if (!offset) return source.markdown;
+    if (backup) {
+      // Keep the large, untouched prefix and suffix out of the typing path.
+      const edit = { source, start: first, tail: source.markdown.length - offset };
+      if (!rememberDraft(backup, diskText(result), edit)) {
+        setSaveWarning("Browser recovery unavailable. Wait for Saved before closing.");
+      }
+      return markdown;
+    }
+    return source.markdown.slice(0, first) + result + source.markdown.slice(offset);
   }
 
-  function resetRenderedEditableBlocks(markdown: string) {
-    const ids = new Set(blocksForMarkdown(markdown).map((block) => block.id));
-    visibleEditableShells().forEach((shell) => {
-      if (shell.dataset.blockShell) ids.add(shell.dataset.blockShell);
-    });
-    if (ids.size === 0) ids.add(markdownBlockIdFromIndex(0));
-
+  // React must never reconcile the children of a browser-mutated editable.
+  // Rotate keys only for changed blocks. An unrelated block keeps its node,
+  // selection, and native undo state across insertions, moves and deletes.
+  function resetRenderedEditableBlocks() {
+    if (!dirtyBlocks.size) return;
+    const changed = [...dirtyBlocks];
     setBlockResetKeys((keys) => {
       const next = { ...keys };
-      ids.forEach((id) => {
-        next[id] = (next[id] ?? 0) + 1;
-      });
+      for (const id of changed) next[id] = (next[id] ?? 0) + 1;
       return next;
     });
   }
@@ -1718,6 +1792,7 @@ function useSkribeController() {
   }
 
   function commitCanvasDom() {
+    if (composing.current) return;
     // A structural edit that remounts blocks (e.g. a list split) blurs the old
     // focused node, which fires this on-blur handler. Re-serializing the DOM mid
     // transition would drop the freshly-created empty item before the caret has
@@ -1732,54 +1807,86 @@ function useSkribeController() {
     const current = stateRef.current;
     if (!current) return;
     const next = stateWithLiveCanvasEdit(current);
+    if (serializationFailed.current) return;
     if (next === current) {
+      if (!pendingSave.current) {
+        forgetDraft(current);
+        setSaveState("saved");
+      }
       if (documentState && current.markdown !== documentState.markdown) {
-        resetRenderedEditableBlocks(current.markdown);
+        resetRenderedEditableBlocks();
         setDocumentState(current);
       }
       liveEditHistoryActiveRef.current = false;
       return;
     }
-    resetRenderedEditableBlocks(next.markdown);
     commit(() => next);
     liveEditHistoryActiveRef.current = false;
   }
 
-  function scheduleLiveCanvasCommit() {
+  function scheduleLiveCanvasCommit(event?: React.FormEvent<HTMLElement>) {
+    const id = event?.currentTarget.dataset.blockId ?? currentBlockIdFromSelection();
+    if (id) dirtyBlocks.add(id);
+    composing.current = Boolean((event?.nativeEvent as InputEvent | undefined)?.isComposing);
+    if (composing.current) {
+      if (liveEditTimerRef.current) window.clearTimeout(liveEditTimerRef.current);
+      liveEditTimerRef.current = null;
+      return;
+    }
     // The writer is typing, so stop re-applying any pending caret placement
     // (e.g. from a just-split list item) — they now own the caret.
     pendingCaretRef.current = null;
     beginLiveEditHistory();
+    // Capture the edit before the debounce. A crash or forced reload may
+    // never dispatch beforeunload, visibilitychange or blur.
+    const current = stateRef.current;
+    if (current) {
+      try {
+        serializeCanvasMarkdown(current.markdown, null, current);
+      } catch {
+        setSaveState("error");
+      }
+    }
+    if (!liveEditTimerRef.current) setSaveState("saving");
     if (liveEditTimerRef.current) window.clearTimeout(liveEditTimerRef.current);
     liveEditTimerRef.current = window.setTimeout(() => {
       liveEditTimerRef.current = null;
       saveLiveCanvasDomQuietly();
       liveEditHistoryActiveRef.current = false;
-    }, 1200);
+    }, 500);
   }
 
   function saveLiveCanvasDomQuietly() {
     const current = stateRef.current;
     if (!current) return;
     const next = stateWithLiveCanvasEdit(current);
-    if (next === current) return;
+    if (serializationFailed.current) return;
+    if (next === current) {
+      if (!pendingSave.current) {
+        forgetDraft(current);
+        setSaveState("saved");
+      }
+      return;
+    }
     if (!liveEditHistoryActiveRef.current && !historyRestoreRef.current) pushUndoSnapshot(current);
 
-    queueDocumentSave(next, { renderSavedState: false });
+    queueDocumentSave(next, 0);
   }
 
   function commit(
-    updater: (state: DocumentState) => DocumentState,
-    options?: { resyncDom?: boolean }
+    updater: (state: DocumentState) => DocumentState
   ) {
-    if (!stateRef.current) return null;
+    if (!stateRef.current || composing.current) return null;
 
     const current = stateRef.current;
     let next: DocumentState;
     let base: DocumentState;
     try {
       base = stateWithPendingLiveCanvasEdit(current);
+      if (serializationFailed.current) return null;
       next = updater(base);
+      if (next === current && current === base) return current;
+      if (!sameReview(base.review, next.review)) reviewDirty.current = true;
       if (!historyRestoreRef.current && next.markdown !== base.markdown) {
         pushUndoSnapshot(base);
       } else if (
@@ -1795,50 +1902,168 @@ function useSkribeController() {
       return null;
     }
 
-    // Structural edits (paste, delete, move, proposal apply, …) change block
-    // content/order programmatically while the live contentEditable DOM was
-    // mutated out-of-band by the browser. React cannot reliably reconcile new
-    // text into such a diverged contentEditable, so callers that restructure the
-    // document opt into a forced remount to repaint the affected blocks instead
-    // of leaving stale DOM until the next blur/click.
-    if (options?.resyncDom && next.markdown !== base.markdown) {
-      resetRenderedEditableBlocks(next.markdown);
-    }
+    // The row key tracks model changes. Also reset any browser-mutated
+    // nodes whose source ended up unchanged (e.g. typing followed by undo).
+    resetRenderedEditableBlocks();
+    if (liveEditTimerRef.current) window.clearTimeout(liveEditTimerRef.current);
+    liveEditTimerRef.current = null;
     setDocumentState(next);
-    queueDocumentSave(next, { renderSavedState: true });
+    queueDocumentSave(next);
     liveEditHistoryActiveRef.current = false;
 
     return next;
   }
 
-  function queueDocumentSave(next: DocumentState, { renderSavedState }: { renderSavedState: boolean }) {
-    stateEpochRef.current += 1;
-    const saveEpoch = stateEpochRef.current;
-    stateRef.current = next;
-    setSaveState("saving");
-
-    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(() => {
-      saveDocument(next)
-        .then((saved) => {
-          if (saveEpoch !== stateEpochRef.current || isOlderDocument(saved, stateRef.current)) return;
-          const current = stateRef.current;
-          const merged = current
-            ? {
-                ...saved,
-                agentSession: current.agentSession ?? saved.agentSession
-              }
-            : saved;
-          stateRef.current = merged;
-          if (renderSavedState || !shouldAvoidDocumentRenderWhileEditing(merged)) setDocumentState(merged);
-          setSaveState("saved");
-          refreshRevisions();
-        })
-        .catch(() => {
-          if (saveEpoch === stateEpochRef.current) setSaveState("error");
-        });
-    }, 350);
+  function backUp(state: DocumentState, markdown: string) {
+    if (!rememberDraft(state, diskText(markdown))) {
+      setSaveWarning("Browser recovery unavailable. Wait for Saved before closing.");
+    }
   }
+
+  function restoreBrowserCopy(copy: RecoveryCopy, original: string) {
+    const current = stateRef.current;
+    if (!current || !copy.key.startsWith(draftKey(current)) || current.markdown !== original ||
+        pendingSave.current || liveEditTimerRef.current) return false;
+    const restored = commit((base) => ({
+      ...base, markdown: copy.markdown, review: { ...base.review, updatedAt: nowIso() }
+    }));
+    if (!restored) return false;
+    restoringCopy.current = copy;
+    void flushDocumentSave(false, false);
+    return true;
+  }
+
+  function queueDocumentSave(next: DocumentState, delay = 350) {
+    backUp(next, next.markdown);
+    stateEpochRef.current += 1;
+    stateRef.current = next;
+    pendingSave.current = true;
+    setSaveState("saving");
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(flushDocumentSave, delay);
+  }
+
+  async function flushDocumentSave(keepalive = false, autosave = true): Promise<void> {
+    cancelRetry();
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = null;
+    if (writing.current) {
+      return writing.current.then(() => {
+        if (pendingSave.current && !saveTimerRef.current && !writing.current && !conflict.current) {
+          return flushDocumentSave(keepalive, autosave);
+        }
+      });
+    }
+    const next = stateRef.current;
+    const base = committed.current;
+    if (!next || !base || !pendingSave.current || next.id !== base.id) return;
+    const epoch = stateEpochRef.current;
+    const textOnly = !reviewDirty.current && !!base.markdownVersion;
+    const markdown = diskText(next.markdown);
+    writing.current = saveDocument({ ...next, markdown }, base, { textOnly, keepalive, autosave })
+      .then(({ revisionState: history, ...saved }) => {
+        if (!stateRef.current || saved.id !== stateRef.current.id || saved.markdown !== markdown) throw new DocumentConflictError();
+        // An agent can finish after a local review action was queued behind
+        // this text save. Never promote that older review to the new version.
+        // Compare payloads only in this race, never on the typing path.
+        if (textOnly && reviewDirty.current && committed.current) {
+          const { updatedAt: _old, ...expected } = committed.current.review;
+          const { updatedAt: _new, ...actual } = saved.review;
+          if (JSON.stringify(expected) !== JSON.stringify(actual)) {
+            conflict.current = true;
+            setSaveState("error");
+            setSaveWarning("Review changed. Export your draft before reloading.");
+            return;
+          }
+        }
+        committed.current = saved;
+        if (history) setRevisionState(history);
+        conflict.current = false;
+        retryCount.current = 0;
+        if (epoch !== stateEpochRef.current) {
+          if (!reviewDirty.current) {
+            stateRef.current = { ...stateRef.current, review: saved.review, agentSession: saved.agentSession };
+          }
+          return;
+        }
+        pendingSave.current = false;
+        reviewDirty.current = false;
+        const merged = { ...saved, markdown: next.markdown };
+        stateRef.current = merged;
+        if (!liveEditTimerRef.current && !serializationFailed.current && !composing.current) {
+          forgetDraft(next);
+          if (restoringCopy.current) {
+            discardCopy(restoringCopy.current);
+            restoringCopy.current = null;
+          }
+          if (!shouldAvoidDocumentRenderWhileEditing(merged)) setDocumentState(merged);
+          else if (saved.review.chat.length !== next.review.chat.length || saved.review.proposals.length !== next.review.proposals.length) {
+            setDocumentState(state => state && { ...state, review: saved.review, agentSession: saved.agentSession });
+          }
+          setSaveWarning("");
+          setSaveState("saved");
+        }
+      })
+      .catch((error) => {
+        if (epoch !== stateEpochRef.current) return;
+        setSaveState("error");
+        conflict.current = error instanceof DocumentConflictError;
+        if (conflict.current) {
+          setSaveWarning("File changed. Export your unsaved draft before reloading.");
+        } else if (retryCount.current < 4) {
+          retryTimer.current = window.setTimeout(() => void flushDocumentSave(), 1000 * 2 ** retryCount.current++);
+        }
+      })
+      .finally(() => {
+        writing.current = null;
+      });
+    await writing.current;
+  }
+
+  function flushEditor(keepalive = false) {
+    if (composing.current) return Promise.resolve();
+    if (liveEditTimerRef.current || serializationFailed.current) {
+      if (liveEditTimerRef.current) window.clearTimeout(liveEditTimerRef.current);
+      liveEditTimerRef.current = null;
+      saveLiveCanvasDomQuietly();
+      liveEditHistoryActiveRef.current = false;
+    }
+    return flushDocumentSave(keepalive, false);
+  }
+
+  const flushRef = useRef(flushEditor);
+  useLayoutEffect(() => { flushRef.current = flushEditor; });
+
+  useEffect(() => {
+    const flush = () => { void flushRef.current(); };
+    const leave = () => { void flushRef.current(true); };
+    const onVisibility = () => { if (document.hidden) leave(); };
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s" && !event.isComposing) {
+        event.preventDefault();
+        flush();
+      }
+    };
+    const warnIfUnsaved = (event: BeforeUnloadEvent) => {
+      if (!pendingSave.current && !liveEditTimerRef.current && !serializationFailed.current && !composing.current) return;
+      leave();
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", leave);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("beforeunload", warnIfUnsaved);
+    window.addEventListener("online", flush);
+    return () => {
+      cancelRetry();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", leave);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("beforeunload", warnIfUnsaved);
+      window.removeEventListener("online", flush);
+    };
+  }, [cancelRetry]);
 
   function requestThreadAgentReply(threadId: string) {
     const current = stateRef.current;
@@ -1958,7 +2183,7 @@ function useSkribeController() {
 
     return {
       blockId,
-      sourceIndex: span.textStart + markdownOffsetFromPlainOffset(block.text, plainOffset, edge)
+      sourceIndex: sourceOffset(markdown, span.textStart, markdownOffsetFromPlainOffset(block.text, plainOffset, edge))
     };
   }
 
@@ -1997,11 +2222,11 @@ function useSkribeController() {
     const plainOffset = plainOffsetInEditableBlock(blockNode, range.startContainer, range.startOffset);
     return {
       blockId,
-      sourceIndex: span.textStart + markdownOffsetFromPlainOffset(block.text, plainOffset, "start")
+      sourceIndex: sourceOffset(markdown, span.textStart, markdownOffsetFromPlainOffset(block.text, plainOffset, "start"))
     };
   }
 
-  function updateCrossBlockDragSelection(event: React.PointerEvent<HTMLElement>) {
+  function updateCrossBlockDragSelection(event: React.PointerEvent<HTMLElement>, target = event.currentTarget) {
     const drag = selectionDragRef.current;
     if (!drag) return null;
 
@@ -2034,7 +2259,7 @@ function useSkribeController() {
     window.getSelection()?.removeAllRanges();
 
     try {
-      event.currentTarget.setPointerCapture(drag.pointerId);
+      target.setPointerCapture(drag.pointerId);
     } catch {
       // Pointer capture can fail after the browser has already released the pointer.
     }
@@ -2062,8 +2287,16 @@ function useSkribeController() {
       : null;
   }
 
+  const dragFrame = useRef<number | undefined>(undefined);
   function handleCanvasPointerMove(event: React.PointerEvent<HTMLElement>) {
-    updateCrossBlockDragSelection(event);
+    const drag = selectionDragRef.current;
+    if (!drag) return;
+    const target = event.currentTarget;
+    if (dragFrame.current !== undefined) window.cancelAnimationFrame(dragFrame.current);
+    dragFrame.current = window.requestAnimationFrame(() => {
+      dragFrame.current = undefined;
+      if (selectionDragRef.current === drag) updateCrossBlockDragSelection(event, target);
+    });
   }
 
   function handleCanvasPointerUp(event: React.PointerEvent<HTMLElement>) {
@@ -2115,17 +2348,15 @@ function useSkribeController() {
     skills: AgentSkillSelection[] = []
   ) {
     if (!nextState) return;
-    sendAgentMessage({ source, body, threadId, document: nextState, skills })
+    // Persist once, then run against that server-side document. Re-sending
+    // a snapshot here would bypass conflict checks and race the save.
+    flushEditor()
+      .then(() => {
+        if (pendingSave.current || stateRef.current?.id !== nextState.id) return;
+        return sendAgentMessage({ source, body, threadId, documentId: nextState.id, skills });
+      })
       .then((remote) => {
-        const previous = stateRef.current;
-        stateRef.current = remote;
-        // An agent reply can rewrite the document; remount the edited blocks so
-        // the live editor shows the change rather than stale content.
-        if (previous && remote.markdown !== previous.markdown) {
-          resetRenderedEditableBlocks(remote.markdown);
-        }
-        setDocumentState(remote);
-        setSaveState("saved");
+        if (remote && remote.id === stateRef.current?.id) handleRemoteDocument(remote);
       })
       .catch(() => setSaveState("error"));
   }
@@ -2256,7 +2487,7 @@ function useSkribeController() {
     commit(
       (state) => {
         const markdown = deleteSelectionDraftFromMarkdown(state.markdown, draft);
-        if (!markdown) return state;
+        if (markdown === null) return state;
         didDelete = true;
         return {
           ...state,
@@ -2266,8 +2497,7 @@ function useSkribeController() {
             updatedAt: nowIso()
           }
         };
-      },
-      { resyncDom: true }
+      }
     );
 
     if (!didDelete) return false;
@@ -2340,7 +2570,7 @@ function useSkribeController() {
     if (!block || !span) return null;
 
     const plainOffset = plainOffsetInEditableBlock(blockNode, range.startContainer, range.startOffset);
-    const offset = span.textStart + markdownOffsetFromPlainOffset(block.text, plainOffset, "start");
+    const offset = sourceOffset(markdown, span.textStart, markdownOffsetFromPlainOffset(block.text, plainOffset, "start"));
     return { start: offset, end: offset };
   }
 
@@ -2404,8 +2634,7 @@ function useSkribeController() {
           ...liveState.review,
           updatedAt: nowIso()
         }
-      }),
-      { resyncDom: true }
+      })
     );
     clearCanvasSelectionState();
     showTransientToast(options.asMarkdown ? "Markdown pasted" : "Text pasted");
@@ -2432,8 +2661,7 @@ function useSkribeController() {
           ...liveState.review,
           updatedAt: nowIso()
         }
-      }),
-      { resyncDom: true }
+      })
     );
     clearCanvasSelectionState();
     showTransientToast(label);
@@ -2582,6 +2810,7 @@ function useSkribeController() {
   }
 
   function handleCanvasKeyDown(event: React.KeyboardEvent<HTMLElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     const key = event.key.toLowerCase();
     const isCommand = event.metaKey || event.ctrlKey;
 
@@ -2775,6 +3004,10 @@ function useSkribeController() {
           ? applyThreadSuggestionToMarkdown(state.markdown, thread, suggestion)
           : state.markdown;
 
+      if (status === "accepted" && markdown === state.markdown) {
+        showTransientToast("The passage has changed. Select it again before applying the suggestion.");
+        return state;
+      }
       return {
         ...state,
         markdown,
@@ -2808,7 +3041,7 @@ function useSkribeController() {
           updatedAt
         }
       };
-    }, { resyncDom: true });
+    });
   }
 
   function updateProposalStatus(proposalId: string, status: "accepted" | "rejected") {
@@ -2822,6 +3055,10 @@ function useSkribeController() {
             ? Object.fromEntries(getProposalChangeBlocks(buildProposalDiff(proposal)).map((change) => [change.key, "rejected" as const]))
             : {};
       const markdown = proposal ? applyProposalDecisionTransitions(state.markdown, proposal, decisions) : state.markdown;
+      if (markdown === null) {
+        showTransientToast("This proposal overlaps newer edits. Request a rewrite to keep your changes.");
+        return state;
+      }
       return {
         ...state,
         markdown,
@@ -2848,7 +3085,7 @@ function useSkribeController() {
           updatedAt
         }
       };
-    }, { resyncDom: true });
+    });
   }
 
   function updateProposalChangeDecision(
@@ -2871,6 +3108,10 @@ function useSkribeController() {
         ? applyProposalDecisionTransitions(state.markdown, proposal, nextDecisions)
         : state.markdown;
 
+      if (markdown === null) {
+        showTransientToast("This proposal overlaps newer edits. Request a rewrite to keep your changes.");
+        return state;
+      }
       return {
         ...state,
         markdown,
@@ -2896,7 +3137,7 @@ function useSkribeController() {
           updatedAt
         }
       };
-    }, { resyncDom: true });
+    });
   }
 
   function requestProposalRevision(proposalId: string, change: ProposalChangeBlock, instruction: string) {
@@ -3069,8 +3310,7 @@ function useSkribeController() {
           ...state.review,
           updatedAt: nowIso()
         }
-      }),
-      { resyncDom: true }
+      })
     );
   }
 
@@ -3084,14 +3324,14 @@ function useSkribeController() {
           ...state.review,
           updatedAt: nowIso()
         }
-      }),
-      { resyncDom: true }
+      })
     );
     if (activeBlockId === blockId) setActiveBlockId(null);
   }
 
   function registerBlockRef(blockId: string, node: HTMLElement | null) {
-    blockRefs.current[blockId] = node;
+    if (node) blockRefs.current[blockId] = node;
+    else delete blockRefs.current[blockId];
   }
 
   function updateBlockShape(blockId: string, patch: Parameters<typeof updateMarkdownBlockShape>[2]) {
@@ -3101,7 +3341,7 @@ function useSkribeController() {
 
     // The commit below serializes the live DOM (capturing this and any other
     // block's in-progress edits) while the debounce timer is still armed, then
-    // remounts the block under its new shape via resyncDom.
+    // remounts the block under its new shape.
     //
     // Only fold the live text back in when it has real content. An empty block —
     // notably a focused empty code block, whose contentEditable reports the
@@ -3122,16 +3362,7 @@ function useSkribeController() {
           updatedAt: nowIso()
         }
       };
-    }, { resyncDom: true });
-
-    // Cancel the pending live-edit debounce: its closure captured the
-    // pre-conversion render (e.g. a heading) and, if left to fire, would
-    // re-serialize the stale DOM type and silently revert the shape change.
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
-      liveEditTimerRef.current = null;
-    }
-    liveEditHistoryActiveRef.current = false;
+    });
   }
 
   // Flip a task-list item between done and not-done. Mirrors updateBlockShape:
@@ -3153,13 +3384,7 @@ function useSkribeController() {
         markdown: updateMarkdownBlockShape(withText, positional, { checked: !block.checked }),
         review: { ...state.review, updatedAt: nowIso() }
       };
-    }, { resyncDom: true });
-
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
-      liveEditTimerRef.current = null;
-    }
-    liveEditHistoryActiveRef.current = false;
+    });
   }
 
   // Add or remove a table row/column. Serializes the live table DOM first (so any
@@ -3188,13 +3413,7 @@ function useSkribeController() {
         markdown: updateMarkdownBlock(state.markdown, positional, nextText),
         review: { ...state.review, updatedAt: nowIso() }
       };
-    }, { resyncDom: true });
-
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
-      liveEditTimerRef.current = null;
-    }
-    liveEditHistoryActiveRef.current = false;
+    });
   }
 
   // Put the caret at the end of a table cell's content. Focuses the editable table
@@ -3231,7 +3450,7 @@ function useSkribeController() {
       if (backwards) return false;
       const priorRowCount = tableNode.querySelectorAll("tbody tr").length;
       editTable(blockId, { kind: "add-row" });
-      // The add commits with resyncDom, so the new row appears after React remounts
+      // The new row appears after React remounts
       // the table. Poll a few frames (rather than a single rAF) until the extra row
       // exists, then focus its first cell — the remount can miss one frame under load.
       let attempts = 0;
@@ -3340,19 +3559,13 @@ function useSkribeController() {
     const current = stateRef.current;
     if (!current || blockIds.length === 0) return;
     const selected = new Set(blockIds);
-    const nextBlocks = blocksForMarkdown(serializeCanvasMarkdown(current.markdown)).map((block) =>
+    const raw = serializeCanvasMarkdown(current.markdown);
+    const blocks = blocksForMarkdown(raw);
+    const nextBlocks = blocks.map((block) =>
       selected.has(block.id) && isShapeConvertibleType(block.type) ? { ...block, ...patch } : block
     );
-    const markdown = serializeMarkdownBlocks(nextBlocks);
-    commit(
-      () => ({ ...current, markdown, review: { ...current.review, updatedAt: nowIso() } }),
-      { resyncDom: true }
-    );
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
-      liveEditTimerRef.current = null;
-    }
-    liveEditHistoryActiveRef.current = false;
+    const markdown = patchBlockSequence(raw, blocks, nextBlocks);
+    commit(() => ({ ...current, markdown, review: { ...current.review, updatedAt: nowIso() } }));
     const focusId = activeBlockId && selected.has(activeBlockId) ? activeBlockId : blockIds[0];
     const focusIndex = nextBlocks.findIndex((block) => block.id === focusId);
     if (focusIndex >= 0) {
@@ -3427,6 +3640,7 @@ function useSkribeController() {
     nextRange.collapse(true);
     selection.removeAllRanges();
     selection.addRange(nextRange);
+    scheduleLiveCanvasCommit();
     return true;
   }
 
@@ -3461,13 +3675,39 @@ function useSkribeController() {
       pendingCaretRef.current = null;
       return;
     }
-    applyPendingCaret();
-    window.requestAnimationFrame(() => schedulePendingCaretFlush(attempts - 1));
+    window.requestAnimationFrame(() => {
+      if (!applyPendingCaret()) schedulePendingCaretFlush(attempts - 1);
+      else pendingCaretRef.current = null;
+    });
+  }
+
+  // A DOM shell can contain several logical blocks. Locate the caret in
+  // the live source without treating any private-use character as reserved.
+  function sourceAtCaret(markdown: string, range: Range) {
+    const sentinel = crypto.randomUUID();
+    const marker = document.createTextNode(sentinel);
+    range.insertNode(marker);
+    let raw: string;
+    try {
+      raw = serializeCanvasMarkdown(markdown, closestEditableBlock(marker));
+    } finally {
+      marker.remove();
+    }
+
+    const { ranges, blocks: parsed } = parseEditorSource(raw, renderedSourceRef.current, mintBlockId);
+    const index = parsed.findIndex((block) => block.text.includes(sentinel));
+    if (index < 0) return null;
+    const target = parsed[index];
+    const at = target.text.indexOf(sentinel);
+    return {
+      raw, parsed, ranges, index, target,
+      before: target.text.slice(0, at),
+      after: target.text.slice(at + sentinel.length)
+    };
   }
 
   // Pressing Enter splits the current block at the caret into a new block right
-  // away. The caret is located by inserting a private-use sentinel and serializing
-  // the WHOLE canvas, so the split point is found by its exact position in the
+  // away. Mark the caret in the edited block so we can locate it in the
   // resulting markdown — correct even when one DOM block holds several logical
   // blocks (the bug that an id-based split hit). A heading/quote continuation
   // becomes a paragraph; an empty side is kept (lists via "- ", others via a
@@ -3480,65 +3720,22 @@ function useSkribeController() {
     const range = selection.getRangeAt(0);
     if (!range.collapsed || !canvasRef.current.contains(range.startContainer)) return false;
 
-    const sentinel = "\ue000";
-    const marker = document.createTextNode(sentinel);
-    range.insertNode(marker);
-    let raw: string;
-    try {
-      raw = serializeCanvasMarkdown(current.markdown);
-    } finally {
-      marker.remove();
-    }
-    if (!raw.includes(sentinel)) return false;
+    const caret = sourceAtCaret(current.markdown, range);
+    if (!caret) return false;
+    const { raw, parsed, ranges, index: splitIndex, target, before, after } = caret;
 
-    const parsed = parseMarkdownBlocks(raw);
-    const splitIndex = parsed.findIndex((block) => block.text.includes(sentinel));
-    if (splitIndex < 0) return false;
-    const target = parsed[splitIndex];
-    const at = target.text.indexOf(sentinel);
-    const before = target.text.slice(0, at);
-    const after = target.text.slice(at + sentinel.length);
-
-    const cleaned = parsed.map((block) => ({ ...block, text: block.text.split(sentinel).join("") }));
-    // An empty side is kept via a zero-width space so the new block survives
-    // re-parsing and renders a focusable <br> line.
     const emptyMarker = "\u200b";
-    const targetIsList = target.type === "ordered-list" || target.type === "unordered-list";
-    const targetIsEmpty = (before + after).replace(/\u200b/g, "").trim() === "";
+    const isList = target.type === "ordered-list" || target.type === "unordered-list";
+    const exitList = isList && !(before + after).replace(/\u200b/g, "").trim();
+    const continueAsParagraph = exitList || target.type === "heading" || target.type === "quote";
+    const continuation: MarkdownBlock = continueAsParagraph
+      ? { id: target.id, type: "paragraph", text: after || emptyMarker }
+      : { ...target, text: after || emptyMarker };
+    const replacement = exitList ? [continuation] : [{ ...target, text: before || emptyMarker }, continuation];
+    const markdown = replaceBlockRange(raw, parsed, ranges, splitIndex, splitIndex, replacement);
+    const caretIndex = splitIndex + replacement.length - 1;
 
-    let nextBlocks: ReturnType<typeof parseMarkdownBlocks>;
-    let caretIndex: number;
-    if (targetIsList && targetIsEmpty) {
-      // Enter on an empty list item exits the list: turn the item into an empty
-      // paragraph (which lands below the list) instead of adding another bullet.
-      nextBlocks = cleaned.map((block, index) =>
-        index === splitIndex
-          ? { ...block, type: "paragraph", level: undefined, marker: undefined, text: emptyMarker }
-          : block
-      );
-      caretIndex = splitIndex;
-    } else {
-      // A heading/quote continues as a paragraph; other types continue as themselves.
-      const afterType = target.type === "heading" || target.type === "quote" ? "paragraph" : target.type;
-      const beforeBlock = { ...cleaned[splitIndex], text: before || emptyMarker };
-      const afterBlock =
-        afterType === target.type
-          ? { ...cleaned[splitIndex], text: after || emptyMarker }
-          : { ...cleaned[splitIndex], type: afterType, level: undefined, marker: undefined, text: after || emptyMarker };
-      nextBlocks = [...cleaned.slice(0, splitIndex), beforeBlock, afterBlock, ...cleaned.slice(splitIndex + 1)];
-      caretIndex = splitIndex + 1;
-    }
-    const markdown = serializeMarkdownBlocks(nextBlocks);
-
-    commit(
-      () => ({ ...current, markdown, review: { ...current.review, updatedAt: nowIso() } }),
-      { resyncDom: true }
-    );
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
-      liveEditTimerRef.current = null;
-    }
-    liveEditHistoryActiveRef.current = false;
+    commit(() => ({ ...current, markdown, review: { ...current.review, updatedAt: nowIso() } }));
     pendingCaretRef.current = { index: caretIndex, offset: 0 };
     schedulePendingCaretFlush();
     return true;
@@ -3548,7 +3745,7 @@ function useSkribeController() {
   // ("1. ", "- ", "* ", "# "…"###### ", "> ") turns it into that block right away.
   // Called on the space keypress (before the space is inserted); returns true when
   // it converts, so the caller consumes the space. The caret block is found with the
-  // same whole-canvas sentinel as splitBlockAtCaret, so "start of paragraph" is
+  // same caret marker as splitBlockAtCaret, so "start of paragraph" is
   // correct even when one DOM shell holds several logical blocks.
   function applyTypeInputRule() {
     const current = stateRef.current;
@@ -3558,7 +3755,7 @@ function useSkribeController() {
     const range = selection.getRangeAt(0);
     if (!range.collapsed || !canvasRef.current.contains(range.startContainer)) return false;
 
-    // Cheap pre-check so the whole-canvas serialize below only runs when the caret
+    // Cheap pre-check so the source patch below only runs when the caret
     // could actually sit right after a block prefix ("1." / "-" / "*" / "#" / ">" /
     // a task box "[ ]" ending in "]").
     const prevChar =
@@ -3567,24 +3764,11 @@ function useSkribeController() {
         : "";
     if (!prevChar || !".-*#>]".includes(prevChar)) return false;
 
-    const sentinel = "\ue000";
-    const marker = document.createTextNode(sentinel);
-    range.insertNode(marker);
-    let raw: string;
-    try {
-      raw = serializeCanvasMarkdown(current.markdown);
-    } finally {
-      marker.remove();
-    }
-    if (!raw.includes(sentinel)) return false;
-
-    const parsed = parseMarkdownBlocks(raw);
-    const index = parsed.findIndex((block) => block.text.includes(sentinel));
-    if (index < 0) return false;
-    const target = parsed[index];
-    const at = target.text.indexOf(sentinel);
-    const before = target.text.slice(0, at).replace(/\u200b/g, "");
-    const after = target.text.slice(at + sentinel.length).replace(/\u200b/g, "");
+    const caret = sourceAtCaret(current.markdown, range);
+    if (!caret) return false;
+    const { raw, parsed, ranges, index, target } = caret;
+    const before = caret.before.replace(/\u200b/g, "");
+    const after = caret.after.replace(/\u200b/g, "");
 
     // The ordered/unordered/heading prefixes only match when the block is still a
     // paragraph (their markers don't parse as a block without the trailing space
@@ -3606,34 +3790,24 @@ function useSkribeController() {
 
     if (!ordered && !heading && !unordered && !quote && !task) return false;
 
-    const cleaned = parsed.map((block) => ({ ...block, text: block.text.split(sentinel).join("") }));
     const nextText = after || "\u200b";
     let converted: (typeof parsed)[number];
     if (ordered) {
-      converted = { ...cleaned[index], type: "ordered-list", marker: ordered[1], level: undefined, text: nextText };
+      converted = { ...target, type: "ordered-list", marker: ordered[1], level: undefined, text: nextText };
     } else if (heading) {
-      converted = { ...cleaned[index], type: "heading", marker: undefined, level: heading[1].length, text: nextText };
+      converted = { ...target, type: "heading", marker: undefined, level: heading[1].length, text: nextText };
     } else if (task) {
-      converted = { ...cleaned[index], type: "unordered-list", marker: undefined, level: undefined, checked: task[1].toLowerCase() === "x", text: nextText };
+      converted = { ...target, type: "unordered-list", marker: undefined, level: undefined, checked: task[1].toLowerCase() === "x", text: nextText };
     } else if (unordered) {
-      converted = { ...cleaned[index], type: "unordered-list", marker: undefined, level: undefined, text: nextText };
+      converted = { ...target, type: "unordered-list", marker: undefined, level: undefined, text: nextText };
     } else if (quote) {
-      converted = { ...cleaned[index], type: "quote", marker: undefined, level: undefined, text: nextText };
+      converted = { ...target, type: "quote", marker: undefined, level: undefined, text: nextText };
     } else {
       return false;
     }
-    const nextBlocks = [...cleaned.slice(0, index), converted, ...cleaned.slice(index + 1)];
-    const markdown = serializeMarkdownBlocks(nextBlocks);
+    const markdown = replaceBlockRange(raw, parsed, ranges, index, index, [converted]);
 
-    commit(
-      () => ({ ...current, markdown, review: { ...current.review, updatedAt: nowIso() } }),
-      { resyncDom: true }
-    );
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
-      liveEditTimerRef.current = null;
-    }
-    liveEditHistoryActiveRef.current = false;
+    commit(() => ({ ...current, markdown, review: { ...current.review, updatedAt: nowIso() } }));
     pendingCaretRef.current = { index, offset: 0 };
     schedulePendingCaretFlush();
     return true;
@@ -3643,10 +3817,10 @@ function useSkribeController() {
   // a language) becomes an empty fenced code block with the caret inside.
   //
   // It rebuilds from the on-screen block structure (reconciledBlocksRef) + live DOM
-  // text, NOT from a reparse of stateRef.markdown: once the 1200ms live-save debounce
+  // text, NOT from a reparse of stateRef.markdown: once the live-save debounce
   // has run, the model already contains a bare ``` line that reparses into an
   // unclosed fence swallowing the following blocks. The rendered blocks stay intact
-  // through that save (renderSavedState:false), so they are the reliable source.
+  // through a quiet save, so they are the reliable source.
   function applyCodeFenceInputRule(blockId: string) {
     const current = stateRef.current;
     const node = blockRefs.current[blockId];
@@ -3667,24 +3841,16 @@ function useSkribeController() {
       if (block.id === blockId) {
         return [{ ...block, type: "code" as const, language, level: undefined, marker: undefined, checked: undefined, text: "" }];
       }
-      if (isVoidBlockType(block.type)) return [block];
+      if (isVoidBlockType(block.type) || !dirtyBlocks.has(block.id)) return [block];
       const domNode = blockRefs.current[block.id];
       if (!domNode) return [block];
       const text = blockNodeToMarkdown(domNode, block.type);
-      return text.trim() ? [{ ...block, text }] : [];
+      return text.trim() || block.type === "code" ? [{ ...block, text }] : [];
     });
-    const markdown = serializeMarkdownBlocks(blocks);
+    const markdown = patchBlockSequence(renderedSourceRef.current?.markdown ?? current.markdown, rendered, blocks);
 
-    commit(
-      () => ({ ...current, markdown, review: { ...current.review, updatedAt: nowIso() } }),
-      { resyncDom: true }
-    );
+    commit(() => ({ ...current, markdown, review: { ...current.review, updatedAt: nowIso() } }));
 
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
-      liveEditTimerRef.current = null;
-    }
-    liveEditHistoryActiveRef.current = false;
     pendingCaretRef.current = { index: Math.max(0, blocks.findIndex((block) => block.id === blockId)), offset: 0 };
     schedulePendingCaretFlush();
     return true;
@@ -3714,16 +3880,10 @@ function useSkribeController() {
     commit(
       () => ({
         ...liveState,
-        markdown: serializeMarkdownBlocks(nextBlocks),
+        markdown: patchBlockSequence(liveState.markdown, blocks, nextBlocks),
         review: { ...liveState.review, updatedAt: nowIso() }
-      }),
-      { resyncDom: true }
+      })
     );
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
-      liveEditTimerRef.current = null;
-    }
-    liveEditHistoryActiveRef.current = false;
     pendingCaretRef.current = { index: (index >= 0 ? index : 0) + 1, offset: 0 };
     schedulePendingCaretFlush();
     return true;
@@ -3732,7 +3892,7 @@ function useSkribeController() {
   // Backspace at the very start of a block merges it into the previous block and
   // puts the caret at the join (the end of the previous block's text) — so an
   // empty block is removed and a non-empty one's text is appended. The caret is
-  // located by the same whole-canvas sentinel as splitBlockAtCaret, so "start of
+  // located by the same caret marker as splitBlockAtCaret, so "start of
   // block" is correct even when one DOM shell holds several logical blocks.
   // Returns false (letting the default Backspace delete a character) unless the
   // caret is at the start of a block that has a text-holding block before it.
@@ -3744,26 +3904,12 @@ function useSkribeController() {
     const range = selection.getRangeAt(0);
     if (!range.collapsed || !canvasRef.current.contains(range.startContainer)) return false;
 
-    const sentinel = "\ue000";
-    const marker = document.createTextNode(sentinel);
-    range.insertNode(marker);
-    let raw: string;
-    try {
-      raw = serializeCanvasMarkdown(current.markdown);
-    } finally {
-      marker.remove();
-    }
-    if (!raw.includes(sentinel)) return false;
+    const caret = sourceAtCaret(current.markdown, range);
+    if (!caret) return false;
+    const { raw, parsed, ranges, index } = caret;
+    if (index === 0 || caret.before.replace(/\u200b/g, "")) return false;
 
-    const parsed = parseMarkdownBlocks(raw);
-    const index = parsed.findIndex((block) => block.text.includes(sentinel));
-    if (index <= 0) return false;
-    const target = parsed[index];
-    // Only act when nothing but the caret precedes the block's content.
-    if (target.text.slice(0, target.text.indexOf(sentinel)).replace(/\u200b/g, "").length > 0) return false;
-
-    const cleaned = parsed.map((block) => ({ ...block, text: block.text.split(sentinel).join("") }));
-    const previous = cleaned[index - 1];
+    const previous = parsed[index - 1];
     const previousHoldsText =
       previous.type === "paragraph" ||
       previous.type === "heading" ||
@@ -3773,20 +3919,11 @@ function useSkribeController() {
     if (!previousHoldsText) return false;
 
     const previousText = previous.text.replace(/\u200b/g, "");
-    const currentText = cleaned[index].text.replace(/\u200b/g, "");
+    const currentText = caret.after.replace(/\u200b/g, "");
     const mergedPrevious = { ...previous, text: previousText + currentText };
-    const nextBlocks = [...cleaned.slice(0, index - 1), mergedPrevious, ...cleaned.slice(index + 1)];
-    const markdown = serializeMarkdownBlocks(nextBlocks);
+    const markdown = replaceBlockRange(raw, parsed, ranges, index - 1, index, [mergedPrevious]);
 
-    commit(
-      () => ({ ...current, markdown, review: { ...current.review, updatedAt: nowIso() } }),
-      { resyncDom: true }
-    );
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
-      liveEditTimerRef.current = null;
-    }
-    liveEditHistoryActiveRef.current = false;
+    commit(() => ({ ...current, markdown, review: { ...current.review, updatedAt: nowIso() } }));
     pendingCaretRef.current = { index: index - 1, offset: visibleMarkdownCharacters(previousText).length };
     schedulePendingCaretFlush();
     return true;
@@ -3810,16 +3947,10 @@ function useSkribeController() {
     commit(
       () => ({
         ...liveState,
-        markdown: serializeMarkdownBlocks(nextBlocks),
+        markdown: patchBlockSequence(liveState.markdown, blocks, nextBlocks),
         review: { ...liveState.review, updatedAt: nowIso() }
-      }),
-      { resyncDom: true }
+      })
     );
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
-      liveEditTimerRef.current = null;
-    }
-    liveEditHistoryActiveRef.current = false;
     pendingCaretRef.current = { index: index + 1, offset: 0 };
     schedulePendingCaretFlush();
     return true;
@@ -3844,16 +3975,10 @@ function useSkribeController() {
     commit(
       () => ({
         ...liveState,
-        markdown: serializeMarkdownBlocks(nextBlocks),
+        markdown: patchBlockSequence(liveState.markdown, blocks, nextBlocks),
         review: { ...liveState.review, updatedAt: nowIso() }
-      }),
-      { resyncDom: true }
+      })
     );
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
-      liveEditTimerRef.current = null;
-    }
-    liveEditHistoryActiveRef.current = false;
     pendingCaretRef.current = { index: index + 2, offset: 0 };
     schedulePendingCaretFlush();
     return true;
@@ -3877,16 +4002,10 @@ function useSkribeController() {
     commit(
       () => ({
         ...liveState,
-        markdown: serializeMarkdownBlocks(nextBlocks),
+        markdown: patchBlockSequence(liveState.markdown, blocks, nextBlocks),
         review: { ...liveState.review, updatedAt: nowIso() }
-      }),
-      { resyncDom: true }
+      })
     );
-    if (liveEditTimerRef.current) {
-      window.clearTimeout(liveEditTimerRef.current);
-      liveEditTimerRef.current = null;
-    }
-    liveEditHistoryActiveRef.current = false;
     pendingCaretRef.current = { index: index + 1, offset: 0 };
     schedulePendingCaretFlush();
     return true;
@@ -3937,7 +4056,7 @@ function useSkribeController() {
     const target = linkTargetRef.current;
     const currentState = stateRef.current;
     if (href && target && currentState) {
-      const block = findBlockById(currentState.markdown, target.blockId);
+      const block = findBlockById(stateWithPendingLiveCanvasEdit(currentState).markdown, target.blockId);
       const linkedText = block ? applyMarkdownLinkToSelection(block.text, target, href) : null;
       if (block && linkedText && linkedText !== block.text) {
         commit(
@@ -3948,8 +4067,7 @@ function useSkribeController() {
               ...state.review,
               updatedAt: nowIso()
             }
-          }),
-          { resyncDom: true }
+          })
         );
 
         window.getSelection()?.removeAllRanges();
@@ -4014,7 +4132,8 @@ function useSkribeController() {
     // Void blocks (images, horizontal rules) can't hold a caret, so give them
     // keyboard escapes: Enter adds a paragraph after, Backspace/Delete removes the
     // block. Other keys fall through (so Cmd+Z etc. still work).
-    if (!isCommand && isVoidBlockType((stateRef.current ? findBlockById(stateRef.current.markdown, blockId)?.type : null) ?? "")) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (!isCommand && !event.currentTarget.isContentEditable) {
       if (event.key === "Enter") {
         event.preventDefault();
         insertParagraphAfterBlock(blockId);
@@ -4081,6 +4200,10 @@ function useSkribeController() {
       !event.altKey &&
       !event.nativeEvent.isComposing
     ) {
+      // Native character deletion needs neither a DOM mutation nor a parse.
+      const selection = window.getSelection();
+      if (selection?.isCollapsed && selection.anchorNode?.nodeType === Node.TEXT_NODE &&
+          selection.anchorOffset > 0 && selection.anchorNode.textContent?.[selection.anchorOffset - 1] !== "\u200b") return;
       if (mergeBlockBackward()) {
         event.preventDefault();
         return;
@@ -4105,7 +4228,7 @@ function useSkribeController() {
     }
 
     if (event.key === "Enter" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.nativeEvent.isComposing) {
-      const currentBlock = stateRef.current ? findBlockById(stateRef.current.markdown, blockId) : null;
+      const currentBlock = reconciledBlocksRef.current[renderedSourceRef.current?.byId.get(blockId) ?? -1];
       event.preventDefault();
       setActiveBlockId(blockId);
       const type = currentBlock?.type;
@@ -4215,9 +4338,14 @@ function useSkribeController() {
     await writeClipboardPayload({ plainText: text }, label);
   }
 
+  function currentDraftMarkdown() {
+    const current = stateRef.current;
+    return current ? diskText(stateWithPendingLiveCanvasEdit(current).markdown) : "";
+  }
+
   function exportMarkdown() {
     if (!documentState) return;
-    const blob = new Blob([documentState.markdown], { type: "text/markdown" });
+    const blob = new Blob([currentDraftMarkdown()], { type: "text/markdown" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -4264,27 +4392,31 @@ function useSkribeController() {
         ],
         updatedAt: createdAt
       }
-    }), { resyncDom: true });
+    }));
   }
 
   async function restoreRevision(revisionId: string) {
     if (!revisionId) return;
-    if (saveTimerRef.current) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
+    const id = stateRef.current?.id;
+    if (liveEditTimerRef.current || pendingSave.current || serializationFailed.current) await flushEditor();
+    if (serializationFailed.current) return;
+    if (pendingSave.current || liveEditTimerRef.current || id !== stateRef.current?.id) return;
     stateEpochRef.current += 1;
     const restoreEpoch = stateEpochRef.current;
 
     setIsRestoringRevision(true);
     setSaveState("saving");
     try {
-      const restored = await restoreDocumentRevision(revisionId);
-      if (restoreEpoch === stateEpochRef.current) {
+      if (!committed.current) return;
+      const restored = await restoreDocumentRevision(revisionId, committed.current);
+      if (restoreEpoch === stateEpochRef.current && !liveEditTimerRef.current) {
+        committed.current = restored.document;
+        undoStackRef.current = [];
+        redoStackRef.current = [];
         stateRef.current = restored.document;
         // Restoring a revision swaps the whole document out-of-band; remount the
         // editable blocks so the canvas shows the restored content immediately.
-        resetRenderedEditableBlocks(restored.document.markdown);
+        resetRenderedEditableBlocks();
         setDocumentState(restored.document);
         setRevisionState(restored.revisions);
         setActiveThreadId(null);
@@ -4351,6 +4483,8 @@ function useSkribeController() {
 
   return {
     documentState,
+    restoreBrowserCopy,
+    retrySave: () => void flushEditor(),
     appSettings,
     settingsDraft,
     isSettingsOpen,
@@ -4383,7 +4517,7 @@ function useSkribeController() {
     linkPopover,
     selectionContextMenu,
     linkDraft,
-    lastCopied,
+    lastCopied: saveWarning || lastCopied,
     blockResetKeys,
     blocks: reconciledBlocks,
     agentSession,
@@ -4490,7 +4624,6 @@ function useSkribeController() {
     updateProposalStatus,
     requestProposalRewrite,
     activateThread,
-    updateCanvasBlock,
     registerBlockRef,
     focusCanvasBlock,
     rememberCanvasSelection,
@@ -4514,6 +4647,7 @@ function useSkribeController() {
     cutActiveSelectionToClipboard,
     pasteClipboardFromMenu,
     copyText,
+    currentDraftMarkdown,
     exportMarkdown,
     importMarkdown,
     insertImageFiles,
@@ -4560,6 +4694,7 @@ function SkribeShell() {
   const {
     appSettings,
     documentState,
+    restoreBrowserCopy,
     editorLanguage,
     isFlowMode,
     isLeftRailCollapsed,
@@ -4610,16 +4745,21 @@ function SkribeShell() {
         </button>
       ) : null}
       <SkribeOverlays />
+      <DraftRecoveryDialog
+        key={draftKey(documentState)}
+        storageKey={draftKey(documentState)}
+        saved={documentState.markdown}
+        onRestore={restoreBrowserCopy}
+      />
       {lastCopied ? <div className="toast">{lastCopied}</div> : null}
     </main>
   );
 }
 
 function StatusBar() {
-  const { documentState, agentSession, selectedRuntimeLabel, selectedModelLabel, agentStatusLabel } =
+  const { documentState, words, agentSession, selectedRuntimeLabel, selectedModelLabel, agentStatusLabel } =
     useSkribeControllerContext();
   if (!documentState) return null;
-  const words = documentState.markdown.split(/\s+/).filter(Boolean).length;
   return (
     <footer className="status-bar">
       <div className="status-bar-group">
@@ -4644,7 +4784,9 @@ function Topbar() {
     fileInputRef,
     imageInputRef,
     saveState,
+    retrySave,
     copyText,
+    currentDraftMarkdown,
     exportMarkdown,
     importMarkdown,
     insertImageFiles,
@@ -4670,10 +4812,17 @@ function Topbar() {
 
       <div className="topbar-actions">
         <AgentConfigControl />
-        <span className={`save-pill is-${saveState}`}>
-          {saveState === "saving" ? <RefreshCw size={14} /> : <Save size={14} />}
-          {saveState}
-        </span>
+        {saveState === "error" ? (
+          <button type="button" className="save-pill is-error" title="Retry save" aria-label="Retry save" onClick={retrySave}>
+            <Save size={14} />
+            {saveState}
+          </button>
+        ) : (
+          <span className={`save-pill is-${saveState}`}>
+            {saveState === "saving" ? <RefreshCw size={14} /> : <Save size={14} />}
+            {saveState}
+          </span>
+        )}
         <button type="button" className="icon-button" onClick={openSettingsDialog} title="Settings" aria-label="Settings">
           <Settings size={17} />
         </button>
@@ -4692,7 +4841,7 @@ function Topbar() {
         <button
           type="button"
           className="icon-button"
-          onClick={() => copyText(documentState.markdown, "Markdown copied")}
+          onClick={() => copyText(currentDraftMarkdown(), "Markdown copied")}
           title="Copy Markdown"
           aria-label="Copy Markdown"
         >
@@ -4999,6 +5148,14 @@ function LeftRail() {
   );
 }
 
+// Memoized rows must still dispatch to the latest committed controller. In
+// particular, a blur after a structural edit must not read an old selection.
+function useCanvasEvent<Args extends unknown[], Result>(handler: (...args: Args) => Result) {
+  const latest = useRef(handler);
+  useLayoutEffect(() => { latest.current = handler; }, [handler]);
+  return useCallback((...args: Args) => latest.current(...args), []);
+}
+
 function CenterPane() {
   const {
     activeBlockId,
@@ -5039,13 +5196,32 @@ function CenterPane() {
     requestProposalRewrite,
     scheduleLiveCanvasCommit,
     setPanelMode,
-    updateCanvasBlock,
     updateFloatingToolbarPosition,
     updateProposalChangeDecision,
     updateProposalStatus,
     toggleTaskListItem,
     editTable
   } = useSkribeControllerContext();
+
+  const canvasEvents = {
+    onActivateThread: useCanvasEvent((threadId: string) => {
+      activateThread(threadId);
+      setPanelMode("threads");
+    }),
+    onRegisterBlock: useCanvasEvent(registerBlockRef),
+    onFocusBlock: useCanvasEvent(focusCanvasBlock),
+    onRememberSelection: useCanvasEvent(rememberCanvasSelection),
+    onShortcut: useCanvasEvent(handleEditorShortcut),
+    onCommitDocument: useCanvasEvent(commitCanvasDom),
+    onDocumentInput: useCanvasEvent(scheduleLiveCanvasCommit),
+    onMoveBlock: useCanvasEvent(moveCanvasBlock),
+    onDeleteBlock: useCanvasEvent(deleteCanvasBlock),
+    onToggleTask: useCanvasEvent(toggleTaskListItem),
+    onEditTable: useCanvasEvent(editTable),
+    onProposalChangeDecision: useCanvasEvent(updateProposalChangeDecision),
+    onRequestProposalRevision: useCanvasEvent(requestProposalRevision),
+    onTableImageExported: useCanvasEvent(notifyTableImageExported),
+  };
 
   if (!documentState) return null;
 
@@ -5083,34 +5259,18 @@ function CenterPane() {
           />
         )}
         <EditableMarkdownCanvas
+          key={documentState.id}
           markdown={documentState.markdown}
           blocks={blocks}
           editorLanguage={editorLanguage}
-          threads={isFlowMode ? [] : threads}
+          threads={isFlowMode ? emptyThreads : threads}
           inlineProposal={isFlowMode ? null : activeInlineProposal}
           diffViewMode={appSettings.diffViewMode}
           selectionPreview={isFlowMode ? null : selectionDraft ?? pendingSelectionDraft}
           blockResetKeys={blockResetKeys}
           activeBlockId={activeBlockId}
           activeThreadId={activeThread?.id ?? null}
-          onActivateThread={(threadId) => {
-            activateThread(threadId);
-            setPanelMode("threads");
-          }}
-          onUpdateBlock={updateCanvasBlock}
-          onRegisterBlock={registerBlockRef}
-          onFocusBlock={focusCanvasBlock}
-          onRememberSelection={rememberCanvasSelection}
-          onShortcut={handleEditorShortcut}
-          onCommitDocument={commitCanvasDom}
-          onDocumentInput={scheduleLiveCanvasCommit}
-          onMoveBlock={moveCanvasBlock}
-          onDeleteBlock={deleteCanvasBlock}
-          onToggleTask={toggleTaskListItem}
-          onEditTable={editTable}
-          onProposalChangeDecision={updateProposalChangeDecision}
-          onRequestProposalRevision={requestProposalRevision}
-          onTableImageExported={notifyTableImageExported}
+          {...canvasEvents}
         />
       </div>
     </section>
@@ -5894,13 +6054,12 @@ interface MarkdownCanvasProps {
   activeBlockId: string | null;
   activeThreadId: string | null;
   onActivateThread: (threadId: string) => void;
-  onUpdateBlock: (blockId: string, text: string) => void;
   onRegisterBlock: (blockId: string, node: HTMLElement | null) => void;
   onFocusBlock: (blockId: string) => void;
   onRememberSelection: () => void;
   onShortcut: (event: React.KeyboardEvent<HTMLElement>, blockId: string) => void;
   onCommitDocument: () => void;
-  onDocumentInput: () => void;
+  onDocumentInput: (event: React.FormEvent<HTMLElement>) => void;
   onMoveBlock: (blockId: string, targetBlockId: string, placement: BlockDropPlacement) => void;
   onDeleteBlock: (blockId: string) => void;
   onToggleTask: (blockId: string) => void;
@@ -6053,7 +6212,7 @@ function LinkPopover({
   );
 }
 
-function EditableMarkdownCanvas({
+const EditableMarkdownCanvas = React.memo(function EditableMarkdownCanvas({
   markdown,
   blocks,
   editorLanguage,
@@ -6065,7 +6224,6 @@ function EditableMarkdownCanvas({
   activeBlockId,
   activeThreadId,
   onActivateThread,
-  onUpdateBlock,
   onRegisterBlock,
   onFocusBlock,
   onRememberSelection,
@@ -6099,7 +6257,7 @@ function EditableMarkdownCanvas({
       return block.marker === marker ? block : { ...block, marker };
     });
   }, [blocks]);
-  const blockSpans = useMemo(() => getMarkdownBlockLineSpans(markdown), [markdown]);
+
   const selectionPreviewThread = useMemo<ReviewThread | null>(
     () =>
       selectionPreview
@@ -6122,44 +6280,35 @@ function EditableMarkdownCanvas({
   const canvasActiveThreadId = selectionPreviewThread?.id ?? activeThreadId;
   const anchorRangesByBlock = useMemo(() => {
     const byBlock = new Map<string, BlockAnchorRange[]>();
+    if (!canvasThreads.length) return byBlock;
+    const blockSpans = getMarkdownBlockLineSpans(markdown);
     // Block ids are stable (reconciled), but line spans come from a positional
     // re-parse, so align them by document order rather than by id.
-    const spansByBlock = new Map(visibleBlocks.map((block, index) => [block.id, blockSpans[index] ?? null]));
-
-    // Resolve each anchor's CURRENT position by re-finding its text rather than
-    // trusting the absolute offset captured when the comment was made — otherwise
-    // editing text above a comment shifts the document and the highlight drifts.
-    const resolvedRanges = new Map<string, { start: number; end: number }>();
     for (const thread of canvasThreads) {
       if (thread.anchor.kind !== "markdown-range") continue;
       if (thread.status !== "open" && thread.id !== canvasActiveThreadId) continue;
       const resolved = resolveSelectionDraftRange(markdown, thread.anchor);
-      if (resolved && resolved.end > resolved.start) resolvedRanges.set(thread.id, resolved);
-    }
-
-    for (const block of visibleBlocks) {
-      const blockSpan = spansByBlock.get(block.id) ?? null;
-      if (blockSpan === null) continue;
-
-      const blockAnchorRanges: BlockAnchorRange[] = [];
-      for (const thread of canvasThreads) {
-        const resolved = resolvedRanges.get(thread.id);
-        if (!resolved || resolved.end <= blockSpan.textStart || resolved.start >= blockSpan.textEnd) {
-          continue;
-        }
-
-        const range = {
-          thread,
-          start: clamp(resolved.start - blockSpan.textStart, 0, block.text.length),
-          end: clamp(resolved.end - blockSpan.textStart, 0, block.text.length)
-        };
-        if (range.end > range.start) blockAnchorRanges.push(range);
+      if (!resolved) continue;
+      let low = 0, high = blockSpans.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (blockSpans[mid].textEnd <= resolved.start) low = mid + 1;
+        else high = mid;
       }
-
-      if (blockAnchorRanges.length > 0) byBlock.set(block.id, blockAnchorRanges);
+      for (let i = low; i < blockSpans.length && blockSpans[i].textStart < resolved.end; i++) {
+        const span = blockSpans[i];
+        const block = visibleBlocks[i];
+        if (!block) continue;
+        const start = blockOffset(markdown, span.textStart, resolved.start);
+        const end = blockOffset(markdown, span.textStart, Math.min(span.textEnd, resolved.end));
+        if (end <= start) continue;
+        const ranges = byBlock.get(block.id) ?? [];
+        ranges.push({ thread, start, end });
+        byBlock.set(block.id, ranges);
+      }
     }
     return byBlock;
-  }, [blockSpans, canvasActiveThreadId, canvasThreads, markdown, visibleBlocks]);
+  }, [canvasActiveThreadId, canvasThreads, markdown, visibleBlocks]);
   const inlineChangesByBlock = useMemo(() => {
     const byBlock = new Map<string, InlineProposalChange[]>();
     inlineProposal?.changes.forEach((change) => {
@@ -6175,6 +6324,9 @@ function EditableMarkdownCanvas({
     () => inlineProposal?.changes.filter((change) => !change.anchorBlockId && !change.decision) ?? [],
     [inlineProposal]
   );
+
+  const legacyThreads = useMemo(() => threads.filter(thread => thread.anchor.kind !== "markdown-range"), [threads]);
+  const threadKey = useMemo(() => threadsRenderKey(legacyThreads), [legacyThreads]);
 
   function clearBlockDragState() {
     setDraggingBlockId(null);
@@ -6209,6 +6361,9 @@ function EditableMarkdownCanvas({
     return blockId;
   }
 
+  const dragOver = useCanvasEvent(updateDropTarget);
+  const drop = useCanvasEvent(dropBlock);
+
   return (
     <>
       {unanchoredInlineChanges.map((change) => (
@@ -6232,47 +6387,36 @@ function EditableMarkdownCanvas({
 
           return (
             <React.Fragment key={block.id}>
-              <EditableBlockShell
-                blockId={block.id}
+              <CanvasRow
+                block={block}
+                resetKey={blockResetKeys[block.id] ?? 0}
                 isActive={activeBlockId === block.id}
                 isDragging={draggingBlockId === block.id}
                 dropPlacement={dropTarget?.blockId === block.id ? dropTarget.placement : null}
-                onDragStart={(event) => {
-                  event.dataTransfer.effectAllowed = "move";
-                  event.dataTransfer.setData("text/plain", block.id);
-                  setDraggingBlockId(block.id);
-                }}
-                onDragOver={(event) => updateDropTarget(event, block.id)}
-                onDragLeave={(event) => {
-                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                    setDropTarget((current) => (current?.blockId === block.id ? null : current));
-                  }
-                }}
-                onDrop={(event) => dropBlock(event, block.id)}
-                onDragEnd={clearBlockDragState}
-                onDelete={() => onDeleteBlock(block.id)}
+                setDragging={setDraggingBlockId}
+                setDropTarget={setDropTarget}
+                onDragOver={dragOver}
+                onDrop={drop}
+                onDelete={onDeleteBlock}
                 showControls={blocks.length > 0}
-              >
-                <EditableBlock
-                  key={`${block.id}:${blockResetKeys[block.id] ?? 0}`}
-                  block={block}
-                  anchorRanges={blockAnchorRanges}
-                  editorLanguage={editorLanguage}
-                  threads={canvasThreads}
-                  activeThreadId={canvasActiveThreadId}
-                  onActivateThread={onActivateThread}
-                  onUpdateBlock={onUpdateBlock}
-                  onRegisterBlock={onRegisterBlock}
-                  onFocusBlock={onFocusBlock}
-                  onRememberSelection={onRememberSelection}
-                  onShortcut={onShortcut}
-                  onCommitDocument={onCommitDocument}
-                  onDocumentInput={onDocumentInput}
-                  onToggleTask={onToggleTask}
-                  onEditTable={onEditTable}
-                  onTableImageExported={onTableImageExported}
-                />
-              </EditableBlockShell>
+                deferControls={blocks.length > 300}
+                anchorRanges={blockAnchorRanges}
+                editorLanguage={editorLanguage}
+                threads={legacyThreads}
+                threadKey={threadKey}
+                activeThreadId={legacyThreads.length || blockAnchorRanges.some(range => range.thread.id === canvasActiveThreadId)
+                  ? canvasActiveThreadId : null}
+                onActivateThread={onActivateThread}
+                onRegisterBlock={onRegisterBlock}
+                onFocusBlock={onFocusBlock}
+                onRememberSelection={onRememberSelection}
+                onShortcut={onShortcut}
+                onCommitDocument={onCommitDocument}
+                onDocumentInput={onDocumentInput}
+                onToggleTask={onToggleTask}
+                onEditTable={onEditTable}
+                onTableImageExported={onTableImageExported}
+              />
               {inlineChanges.map((change) => (
                 <InlineProposalChangeCard
                   key={`${change.proposalId}:${change.key}`}
@@ -6288,52 +6432,79 @@ function EditableMarkdownCanvas({
       </div>
     </>
   );
-}
+});
 
-function EditableBlockShell({
-  blockId,
-  isActive,
-  isDragging,
-  dropPlacement,
-  onDragStart,
-  onDragOver,
-  onDragLeave,
-  onDrop,
-  onDragEnd,
-  onDelete,
-  showControls,
-  children
-}: {
-  blockId: string;
+interface CanvasRowProps extends EditableBlockProps {
+  resetKey: number;
   isActive: boolean;
   isDragging: boolean;
   dropPlacement: BlockDropPlacement | null;
-  onDragStart: (event: React.DragEvent<HTMLButtonElement>) => void;
-  onDragOver: (event: React.DragEvent<HTMLDivElement>) => void;
-  onDragLeave: (event: React.DragEvent<HTMLDivElement>) => void;
-  onDrop: (event: React.DragEvent<HTMLDivElement>) => void;
-  onDragEnd: () => void;
-  onDelete: () => void;
-  showControls?: boolean;
-  children: React.ReactNode;
-}) {
+  showControls: boolean;
+  deferControls: boolean;
+  threadKey: string;
+  setDragging: (id: string | null) => void;
+  setDropTarget: React.Dispatch<React.SetStateAction<{ blockId: string; placement: BlockDropPlacement } | null>>;
+  onDragOver: (event: React.DragEvent<HTMLElement>, id: string) => void;
+  onDrop: (event: React.DragEvent<HTMLElement>, id: string) => void;
+  onDelete: (id: string) => void;
+}
+
+// Each pair of hidden controls contains two buttons and eleven SVG nodes.
+// Keep the editable text in the DOM for selection, accessibility and Find.
+// Only defer the controls well outside the scroll area of a long manuscript.
+const controlVisibility = new WeakMap<Element, (visible: boolean) => void>();
+const controlObservers = new WeakMap<Element, IntersectionObserver>();
+function useNearbyControls(defer: boolean) {
+  const [nearby, setNearby] = useState(false);
+  const observe = useCallback((shell: HTMLDivElement | null) => {
+    if (!shell || !defer || typeof IntersectionObserver === "undefined") return;
+    const root = shell.closest(".markdown-canvas");
+    if (!root) return;
+    let observer = controlObservers.get(root);
+    if (!observer) {
+      observer = new IntersectionObserver(entries => {
+        for (const entry of entries) controlVisibility.get(entry.target)?.(entry.isIntersecting);
+      }, { root, rootMargin: "1200px" });
+      controlObservers.set(root, observer);
+    }
+    controlVisibility.set(shell, setNearby);
+    observer.observe(shell);
+    return () => {
+      controlVisibility.delete(shell);
+      observer.unobserve(shell);
+    };
+  }, [defer]);
+  return { observe, nearby: !defer || nearby || typeof IntersectionObserver === "undefined" };
+}
+
+const CanvasRow = React.memo(function CanvasRow({
+  resetKey, isActive, isDragging, dropPlacement, setDragging, setDropTarget,
+  onDragOver, onDrop, onDelete, showControls, deferControls, threadKey, ...editable
+}: CanvasRowProps) {
+  const blockId = editable.block.id;
+  const { observe, nearby } = useNearbyControls(deferControls);
   return (
     <div
+      ref={observe}
       className={`editable-block-shell ${isActive ? "is-active" : ""} ${isDragging ? "is-dragging" : ""} ${
         dropPlacement ? `is-drop-${dropPlacement}` : ""
       }`}
       data-block-shell={blockId}
-      onDragOver={onDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={onDrop}
+      onDragOver={(event) => onDragOver(event, blockId)}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setDropTarget((current) => current?.blockId === blockId ? null : current);
+        }
+      }}
+      onDrop={(event) => onDrop(event, blockId)}
     >
-      {showControls === false ? null : (
+      {showControls && (nearby || isActive || isDragging) && (
         <div className="editable-block-controls" aria-label="Block controls" contentEditable={false}>
           <button
             type="button"
             className="block-delete-button"
             onMouseDown={(event) => event.preventDefault()}
-            onClick={onDelete}
+            onClick={() => onDelete(blockId)}
             title="Delete block"
             aria-label="Delete block"
           >
@@ -6343,8 +6514,15 @@ function EditableBlockShell({
             type="button"
             className="block-drag-handle"
             draggable
-            onDragStart={onDragStart}
-            onDragEnd={onDragEnd}
+            onDragStart={(event) => {
+              event.dataTransfer.effectAllowed = "move";
+              event.dataTransfer.setData("text/plain", blockId);
+              setDragging(blockId);
+            }}
+            onDragEnd={() => {
+              setDragging(null);
+              setDropTarget(null);
+            }}
             title="Drag to move block"
             aria-label="Drag to move block"
           >
@@ -6352,10 +6530,15 @@ function EditableBlockShell({
           </button>
         </div>
       )}
-      <div className="editable-block-content">{children}</div>
+      <div className="editable-block-content">
+        <EditableBlock key={JSON.stringify([resetKey, editable.block])} {...editable} />
+      </div>
     </div>
   );
-}
+}, (a, b) => a.resetKey === b.resetKey && a.isActive === b.isActive && a.isDragging === b.isDragging &&
+  a.dropPlacement === b.dropPlacement && a.showControls === b.showControls && a.deferControls === b.deferControls && a.threadKey === b.threadKey &&
+  a.editorLanguage === b.editorLanguage && a.activeThreadId === b.activeThreadId &&
+  sameBlock(a.block, b.block) && anchorRangesRenderKey(a.anchorRanges) === anchorRangesRenderKey(b.anchorRanges));
 
 interface EditableBlockProps {
   block: ReturnType<typeof parseMarkdownBlocks>[number];
@@ -6364,26 +6547,24 @@ interface EditableBlockProps {
   threads: ReviewThread[];
   activeThreadId: string | null;
   onActivateThread: (threadId: string) => void;
-  onUpdateBlock: (blockId: string, text: string) => void;
   onRegisterBlock: (blockId: string, node: HTMLElement | null) => void;
   onFocusBlock: (blockId: string) => void;
   onRememberSelection: () => void;
   onShortcut: (event: React.KeyboardEvent<HTMLElement>, blockId: string) => void;
   onCommitDocument: () => void;
-  onDocumentInput: () => void;
+  onDocumentInput: (event: React.FormEvent<HTMLElement>) => void;
   onToggleTask: (blockId: string) => void;
   onEditTable: (blockId: string, edit: TableEdit) => void;
   onTableImageExported: (status: "success" | "error") => void;
 }
 
-const EditableBlock = React.memo(function EditableBlock({
+function EditableBlock({
   block,
   anchorRanges,
   editorLanguage,
   threads,
   activeThreadId,
   onActivateThread,
-  onUpdateBlock,
   onRegisterBlock,
   onFocusBlock,
   onRememberSelection,
@@ -6418,6 +6599,7 @@ const EditableBlock = React.memo(function EditableBlock({
       onCommitDocument();
     },
     onInput: onDocumentInput,
+    onCompositionEnd: onDocumentInput,
     contentEditable: true,
     suppressContentEditableWarning: true,
     spellCheck: true,
@@ -6549,7 +6731,7 @@ const EditableBlock = React.memo(function EditableBlock({
       {children}
     </p>
   );
-}, areEditableBlockPropsEqual);
+}
 
 function EditableImageBlock({
   block,
@@ -6754,21 +6936,9 @@ function EditableTableBlock({
   );
 }
 
-function areEditableBlockPropsEqual(previous: EditableBlockProps, next: EditableBlockProps) {
-  return (
-    previous.activeThreadId === next.activeThreadId &&
-    previous.editorLanguage === next.editorLanguage &&
-    anchorRangesRenderKey(previous.anchorRanges) === anchorRangesRenderKey(next.anchorRanges) &&
-    previous.block.id === next.block.id &&
-    previous.block.type === next.block.type &&
-    previous.block.text === next.block.text &&
-    previous.block.level === next.block.level &&
-    previous.block.marker === next.block.marker &&
-    previous.block.language === next.block.language &&
-    previous.block.checked === next.block.checked &&
-    previous.onTableImageExported === next.onTableImageExported &&
-    threadsRenderKey(previous.threads) === threadsRenderKey(next.threads)
-  );
+function sameBlock(a: MarkdownBlock, b: MarkdownBlock) {
+  return a.id === b.id && a.type === b.type && a.text === b.text &&
+    a.level === b.level && a.marker === b.marker && a.language === b.language && a.checked === b.checked;
 }
 
 function anchorRangesRenderKey(ranges: BlockAnchorRange[]) {

@@ -343,6 +343,7 @@ export async function seedReview(baseUrl, patch) {
     method: "PUT",
     body: JSON.stringify({
       markdown: document.markdown,
+      baseUpdatedAt: document.review.updatedAt,
       review: nextReview
     })
   });

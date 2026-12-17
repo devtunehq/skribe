@@ -243,6 +243,8 @@ export interface FileInfo {
 }
 
 export interface DocumentState {
+  markdownVersion?: string;
+  lastSaveId?: string;
   id?: string;
   markdown: string;
   review: ReviewState;
@@ -333,6 +335,6 @@ export interface AgentMessageRequest {
   source: "chat" | "thread";
   body: string;
   threadId?: string | null;
-  document: DocumentState;
+  documentId?: string;
   skills?: AgentSkillSelection[];
 }
