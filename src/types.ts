@@ -333,6 +333,6 @@ export interface AgentMessageRequest {
   source: "chat" | "thread";
   body: string;
   threadId?: string | null;
-  document: DocumentState;
+  documentId?: string;
   skills?: AgentSkillSelection[];
 }

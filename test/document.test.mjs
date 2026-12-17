@@ -17,7 +17,8 @@ import {
   withTableRowRemoved,
   shouldPasteAsMarkdownBlocks,
   spliceMarkdownPaste,
-  updateMarkdownBlock
+  updateMarkdownBlock,
+  updateMarkdownBlockShape
 } from "../src/document.ts";
 import { getMarkdownBlockLineSpans, renderedMarkdownSnippet, visibleMarkdownCharacters } from "../src/markdownRanges.ts";
 
@@ -390,4 +391,26 @@ test("same-type list items stay tight (single newline)", () => {
     { id: "block-1", type: "unordered-list", text: "two" }
   ]);
   assert.equal(md, "- one\n- two\n");
+});
+
+test("block source ranges retain line endings, whitespace and full fences", () => {
+  const raw = ["# Draft", "An opening\r\nline.", "* [x] Done", "> Note", "-----",
+    "| left | right |\r\n| :--- | ---: |\r\n| A | B |", "````ts\r\n```\r\n````", "```\r\nunclosed"];
+  const ranges = [];
+  const markdown = "\r\n" + raw.join("\r\n\r\n");
+  const blocks = parseMarkdownBlocks(markdown, ranges);
+  assert.equal(ranges.length, blocks.length);
+  assert.deepEqual(ranges.map(({ start, end }) => markdown.slice(start, end)), raw);
+});
+
+test("reconciliation of duplicate blocks takes the closest unused match, preferring the earlier tie", () => {
+  const previous = parseMarkdownBlocks("Echo\n\nOther\n\nEcho\n\n# Heading\n\nEcho");
+  const next = parseMarkdownBlocks("Other\n\nEcho\n\n# Heading\n\nEcho\n\nEdited\n\nNew");
+  const result = reconcileBlockIds(previous, next, () => "fresh");
+  assert.deepEqual(result.map(block => block.id), ["block-1", "block-0", "block-3", "block-2", "block-4", "fresh"]);
+});
+
+test("removing a heading marker between adjacent lines keeps three separate paragraphs", () => {
+  const next = updateMarkdownBlockShape("Before\n## Title\nAfter\n", "block-1", { type: "paragraph" });
+  assert.equal(next, "Before\n\nTitle\n\nAfter\n");
 });

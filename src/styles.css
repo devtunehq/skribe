@@ -1439,6 +1439,15 @@ button {
 
 /* ---------- Document canvas (Paper White writing surface) ---------- */
 
+/* The desktop grid supplies both dimensions. Don't remeasure the whole
+   manuscript for intrinsic grid sizing on every keystroke. Narrow layouts
+   grow with the text, so they must retain intrinsic sizing. */
+@media (width > 940px) {
+  .markdown-canvas {
+    contain: size;
+  }
+}
+
 .markdown-canvas {
   overflow: auto;
   background: var(--canvas-oat);

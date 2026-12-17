@@ -61,56 +61,41 @@ export function reconcileBlockIds(
   if (previous.length === 0) return parsed;
 
   const used = new Set<number>();
-  const assigned: Array<string | null> = parsed.map(() => null);
+  const assigned: Array<string | undefined> = new Array(parsed.length);
 
-  const nearestUnused = (target: number, eligible: (index: number) => boolean) => {
-    let best = -1;
-    let bestDistance = Number.POSITIVE_INFINITY;
-    for (let index = 0; index < previous.length; index += 1) {
-      if (used.has(index) || !eligible(index)) continue;
-      const distance = Math.abs(index - target);
-      if (distance < bestDistance) {
-        bestDistance = distance;
-        best = index;
-      }
-    }
-    return best;
-  };
-
-  // Pass 1: exact signature match (type/level/marker/language/text), preferring
-  // the previous block closest to this position — handles unchanged and moved
-  // blocks.
-  const previousSignatures = previous.map((block) => markdownBlockSignature(block));
-  parsed.forEach((block, index) => {
-    const signature = markdownBlockSignature(block);
-    const match = nearestUnused(index, (candidate) => previousSignatures[candidate] === signature);
-    if (match >= 0) {
+  // Both inputs are visited in order. For each key, keep a cursor on the
+  // next candidate to the right and a stack of unused ones to the left.
+  // Each position crosses the cursor once, even for thousands of identical
+  // paragraphs. As before, an equal-distance tie goes to the earlier block.
+  function matchBy(key: (block: MarkdownBlock) => string) {
+    const buckets = new Map<string, { positions: number[]; cursor: number; left: number[] }>();
+    previous.forEach((block, index) => {
+      if (used.has(index)) return;
+      const value = key(block);
+      const bucket = buckets.get(value);
+      if (bucket) bucket.positions.push(index);
+      else buckets.set(value, { positions: [index], cursor: 0, left: [] });
+    });
+    parsed.forEach((block, index) => {
+      if (assigned[index] !== undefined) return;
+      const bucket = buckets.get(key(block));
+      if (!bucket) return;
+      const { positions, left } = bucket;
+      while (positions[bucket.cursor] < index) left.push(positions[bucket.cursor++]);
+      const before = left.at(-1);
+      const after = positions[bucket.cursor];
+      if (before === undefined && after === undefined) return;
+      const match = before !== undefined && (after === undefined || index - before <= after - index)
+        ? left.pop()!
+        : positions[bucket.cursor++];
       used.add(match);
       assigned[index] = previous[match].id;
-    }
-  });
+    });
+  }
 
-  // Pass 2: same-type match by nearest position — handles in-place text edits.
-  parsed.forEach((block, index) => {
-    if (assigned[index] !== null) return;
-    const match = nearestUnused(index, (candidate) => previous[candidate].type === block.type);
-    if (match >= 0) {
-      used.add(match);
-      assigned[index] = previous[match].id;
-    }
-  });
-
-  // Pass 3: nearest remaining by position regardless of type — keeps a block's
-  // id when it is reformatted in place (e.g. heading -> paragraph), as long as the
-  // block count is unchanged at that point.
-  parsed.forEach((_block, index) => {
-    if (assigned[index] !== null) return;
-    const match = nearestUnused(index, () => true);
-    if (match >= 0) {
-      used.add(match);
-      assigned[index] = previous[match].id;
-    }
-  });
+  matchBy(markdownBlockSignature);
+  if (used.size < Math.min(previous.length, parsed.length)) matchBy((block) => block.type);
+  if (used.size < Math.min(previous.length, parsed.length)) matchBy(() => "");
 
   // Pass 4: genuinely new blocks get a fresh stable id.
   return parsed.map((block, index) => ({ ...block, id: assigned[index] ?? mintId() }));
@@ -268,9 +253,9 @@ function renderedMarkdownCharacters(markdown: string) {
   return characters;
 }
 
-export function extractOutline(markdown: string) {
+export function extractOutline(markdown: string, blocks = parseMarkdownBlocks(markdown)) {
   const outline: Array<{ id: string; level: number; title: string }> = [];
-  for (const block of parseMarkdownBlocks(markdown)) {
+  for (const block of blocks) {
     if (block.type !== "heading" || (block.level ?? 1) > 3) continue;
     outline.push({
       id: block.id,
@@ -366,12 +351,27 @@ function serializeMarkdownImage(image: MarkdownImage) {
   return `![${alt}](${src}${title})`;
 }
 
-export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
+export interface BlockSourceRange {
+  start: number;
+  end: number;
+}
+
+// Record original character ranges in the same pass that recognizes blocks.
+// Adjacent blank lines and CRLF belong to the source, outside the edited range.
+export function parseMarkdownBlocks(markdown: string, ranges?: BlockSourceRange[]): MarkdownBlock[] {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   const blocks: MarkdownBlock[] = [];
   let paragraph: string[] = [];
 
-  const pushBlock = (block: MarkdownBlockIdentity) => {
+  const starts = [0];
+  if (ranges) {
+    for (let i = 0; i < markdown.length; i++) {
+      if (markdown[i] === "\n") starts.push(i + 1);
+    }
+  }
+  let index = 0;
+  const pushBlock = (block: MarkdownBlockIdentity, first = index, last = first) => {
+    if (ranges) ranges.push({ start: starts[first], end: starts[last] + lines[last].length });
     blocks.push({
       id: markdownBlockIdFromIndex(blocks.length),
       ...block
@@ -387,11 +387,11 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
     pushBlock({
       type: "paragraph",
       text: paragraph.join("\n").trim()
-    });
+    }, index - paragraph.length, index - 1);
     paragraph = [];
   };
 
-  for (let index = 0; index < lines.length; index += 1) {
+  for (; index < lines.length; index += 1) {
     const line = lines[index];
     const trimmed = line.trim();
 
@@ -403,6 +403,7 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
     const codeFence = trimmed.match(/^(`{3,})(\w+)?/);
     if (codeFence) {
       flushParagraph();
+      const start = index;
       const fenceLength = codeFence[1].length;
       const language = codeFence[2] ?? "";
       const codeLines: string[] = [];
@@ -421,7 +422,7 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
         type: "code",
         text: codeLines.join("\n"),
         language
-      });
+      }, start, Math.min(index, lines.length - 1));
       continue;
     }
 
@@ -437,7 +438,7 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       pushBlock({
         type: "table",
         text: tableLines.join("\n")
-      });
+      }, index - tableLines.length + 1, index);
       continue;
     }
 
@@ -528,7 +529,7 @@ function isListBlockType(type: MarkdownBlockType) {
   return type === "ordered-list" || type === "unordered-list";
 }
 
-function serializeMarkdownBlock(block: MarkdownBlock) {
+export function serializeMarkdownBlock(block: MarkdownBlock) {
   const text = block.text.trimEnd();
   if (block.type === "heading") return `${"#".repeat(block.level ?? 2)} ${text}`;
   // A list block can hold several lines once the user presses Enter inside it
@@ -622,19 +623,51 @@ export function spliceMarkdownPaste(markdown: string, start: number, end: number
   return [before, text.trim(), after].filter(Boolean).join("\n\n").trimEnd().concat("\n");
 }
 
+// Replace only the selected source interval. Retain existing gaps except
+// where a list boundary changes (two paragraphs need a blank line).
+export function replaceBlockRange(
+  markdown: string, blocks: MarkdownBlock[], ranges: BlockSourceRange[],
+  first: number, last: number, replacement: MarkdownBlock[]
+) {
+  if (!ranges[first] || !ranges[last]) return markdown;
+  const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
+  const left = blocks[first - 1];
+  const right = blocks[last + 1];
+  const tight = (a: MarkdownBlock, b: MarkdownBlock) => isListBlockType(a.type) && a.type === b.type;
+  let prefix = markdown.slice(0, ranges[first].start);
+  let suffix = markdown.slice(ranges[last].end);
+  if (!replacement.length) {
+    if (!left && !right) return newline;
+    if (right) suffix = markdown.slice(ranges[last + 1].start);
+    else prefix = markdown.slice(0, ranges[first - 1].end);
+    if (left && right && !tight(left, right)) {
+      prefix = markdown.slice(0, ranges[first - 1].end) + newline + newline;
+    }
+  } else {
+    const end = replacement[replacement.length - 1];
+    const needsGap = (a: MarkdownBlock, b: MarkdownBlock, gap: string) =>
+      a.type === "paragraph" && b.type === "paragraph" && gap === newline;
+    if (left && (tight(left, blocks[first]) !== tight(left, replacement[0]) ||
+        needsGap(left, replacement[0], prefix.slice(ranges[first - 1].end)))) {
+      prefix = markdown.slice(0, ranges[first - 1].end) + newline.repeat(tight(left, replacement[0]) ? 1 : 2);
+    }
+    if (right && (tight(blocks[last], right) !== tight(end, right) ||
+        needsGap(end, right, markdown.slice(ranges[last].end, ranges[last + 1].start)))) {
+      suffix = newline.repeat(tight(end, right) ? 1 : 2) + markdown.slice(ranges[last + 1].start);
+    }
+  }
+  const body = serializeMarkdownBlocks(replacement).slice(0, -1).replace(/\n/g, newline);
+  return prefix + body + suffix;
+}
+
 export function updateMarkdownBlock(markdown: string, blockId: string, text: string) {
-  const blocks = parseMarkdownBlocks(markdown);
+  const ranges: BlockSourceRange[] = [];
+  const blocks = parseMarkdownBlocks(markdown, ranges);
   if (blocks.length === 0 && blockId === markdownBlockIdFromIndex(0)) {
     return serializeMarkdownBlocks(text.trim() ? [{ id: blockId, type: "paragraph", text }] : []);
   }
-
-  return serializeMarkdownBlocks(
-    blocks.flatMap((block) => {
-      if (block.id !== blockId) return [block];
-      const nextText = text.trim();
-      return nextText ? [{ ...block, text }] : [];
-    })
-  );
+  const index = blocks.findIndex(block => block.id === blockId);
+  return replaceBlockRange(markdown, blocks, ranges, index, index, text.trim() ? [{ ...blocks[index], text }] : []);
 }
 
 export function updateMarkdownBlockShape(
@@ -642,14 +675,14 @@ export function updateMarkdownBlockShape(
   blockId: string,
   patch: Partial<Pick<MarkdownBlock, "type" | "level" | "marker" | "language" | "checked">>
 ) {
-  const blocks = parseMarkdownBlocks(markdown);
-  return serializeMarkdownBlocks(
-    blocks.map((block) => (block.id === blockId ? { ...block, ...patch } : block))
-  );
+  const ranges: BlockSourceRange[] = [];
+  const blocks = parseMarkdownBlocks(markdown, ranges);
+  const index = blocks.findIndex(block => block.id === blockId);
+  return replaceBlockRange(markdown, blocks, ranges, index, index, [{ ...blocks[index], ...patch }]);
 }
 
 export function deleteMarkdownBlock(markdown: string, blockId: string) {
-  return serializeMarkdownBlocks(parseMarkdownBlocks(markdown).filter((block) => block.id !== blockId));
+  return updateMarkdownBlock(markdown, blockId, "");
 }
 
 export function moveMarkdownBlock(

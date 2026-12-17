@@ -65,15 +65,24 @@ export async function sendToneInterviewMessage(request: ToneInterviewRequest): P
   return payload;
 }
 
-export async function saveDocument(state: DocumentState): Promise<DocumentState> {
+export class DocumentConflictError extends Error {}
+
+export async function saveDocument(state: DocumentState, baseUpdatedAt?: string): Promise<DocumentState> {
+  const body = JSON.stringify({
+    documentId: state.id,
+    baseUpdatedAt,
+    markdown: state.markdown,
+    review: state.review
+  });
   const response = await fetch("/api/document", {
     method: "PUT",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      markdown: state.markdown,
-      review: state.review
-    })
+    // Browser keepalive has a 64 KiB quota. Ordinary requests still work
+    // for larger drafts while a tab is hidden.
+    keepalive: document.hidden && new Blob([body]).size <= 64 * 1024,
+    body
   });
+  if (response.status === 409) throw new DocumentConflictError("Document changed");
   if (!response.ok) throw new Error(`Unable to save document: ${response.status}`);
   return response.json();
 }
@@ -109,12 +118,12 @@ export async function fetchRevisionHistory(): Promise<RevisionState> {
 }
 
 export async function restoreDocumentRevision(
-  revisionId: string
+  revisionId: string, documentId?: string
 ): Promise<{ document: DocumentState; revisions: RevisionState }> {
   const response = await fetch("/api/revisions/restore", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ revisionId })
+    body: JSON.stringify({ revisionId, documentId })
   });
   if (!response.ok) throw new Error(`Unable to restore revision: ${response.status}`);
   return response.json();

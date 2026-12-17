@@ -147,6 +147,18 @@ const imageMimeExtensions = new Map([
 ]);
 const falseProposalDisabledPattern =
   /\b(?:document proposals?\s+(?:are|is)\s+disabled|can't\s+(?:show|return|create)[^.]*\b(?:diff|proposal)[^.]*\b(?:mode|disabled)|can't\s+return\s+a\s+reviewable\s+full[- ]document\s+diff\s+in\s+this\s+mode)\b/i;
+// Revision metadata and the active file are shared across requests. A
+// failed write must reject its own caller without poisoning later writes.
+function serialWriter() {
+  let tail = Promise.resolve();
+  return (write) => {
+    const result = tail.then(write);
+    tail = result.catch(() => {});
+    return result;
+  };
+}
+const writeDocument = serialWriter();
+const writeCheckpoint = serialWriter();
 let checkpointTimer = null;
 let documentMemory = null;
 let settingsMemory = null;
@@ -2441,17 +2453,25 @@ function scheduleCheckpoint() {
   }, 250);
 }
 
-async function checkpoint() {
+function checkpoint() {
+  return writeCheckpoint(persistCheckpoint);
+}
+
+async function persistCheckpoint() {
   if (!documentMemory) return;
   const snapshot = documentMemory;
-  await mkdir(activeDocument.docDir, { recursive: true });
-  await mkdir(dirname(activeDocument.markdownPath), { recursive: true });
+  const target = activeDocument;
+  await mkdir(target.docDir, { recursive: true });
+  await mkdir(dirname(target.markdownPath), { recursive: true });
   await Promise.all([
-    atomicWrite(activeDocument.markdownPath, snapshot.markdown),
-    atomicWrite(activeDocument.reviewPath, JSON.stringify(snapshot.review, null, 2)),
-    atomicWrite(activeDocument.sessionPath, JSON.stringify(snapshot.agentSession, null, 2))
+    atomicWrite(target.markdownPath, snapshot.markdown),
+    atomicWrite(target.reviewPath, JSON.stringify(snapshot.review, null, 2)),
+    atomicWrite(target.sessionPath, JSON.stringify(snapshot.agentSession, null, 2))
   ]);
-  const [draftStat, reviewStat] = await Promise.all([stat(activeDocument.markdownPath), stat(activeDocument.reviewPath)]);
+  const [draftStat, reviewStat] = await Promise.all([stat(target.markdownPath), stat(target.reviewPath)]);
+  // An agent may have published a newer state while the files were being
+  // written. The next scheduled checkpoint owns that state.
+  if (documentMemory !== snapshot || target !== activeDocument) return;
   documentMemory = {
     ...snapshot,
     fileInfo: {
@@ -2617,9 +2637,33 @@ function streamEvents(req, res) {
   res.on("error", cleanup);
 }
 
+const documentWrites = new Set([
+  "PUT /api/document",
+  "POST /api/documents/open",
+  "POST /api/revisions/restore",
+  "POST /api/agent/message",
+  "POST /api/checkpoint"
+]);
+
 async function handleApi(req, res) {
   const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+  if (!documentWrites.has(`${req.method} ${url.pathname}`)) return routeApi(req, res, url);
 
+  // Buffer first so a slow sender doesn't stall other document writes.
+  const body = await parseBody(req);
+  return writeDocument(() => {
+    // A delayed save must never write through to a different file opened
+    // via the CLI. Older clients don't send a document id.
+    const id = body.document?.id ?? body.documentId;
+    if (id !== undefined && id !== getDocument().id) {
+      sendJson(res, 409, { error: "The active document changed" });
+      return true;
+    }
+    return routeApi(req, res, url, body);
+  });
+}
+
+async function routeApi(req, res, url, documentBody) {
   if (req.method === "GET" && url.pathname === "/api/settings") {
     sendJson(res, 200, {
       settings: getSettings(),
@@ -2721,7 +2765,7 @@ async function handleApi(req, res) {
   }
 
   if (req.method === "POST" && url.pathname === "/api/documents/open") {
-    const body = await parseBody(req);
+    const body = documentBody;
     try {
       const document = await openDocument(typeof body.markdownPath === "string" && body.markdownPath.trim() ? body.markdownPath : null);
       sendJson(res, 200, {
@@ -2802,15 +2846,19 @@ async function handleApi(req, res) {
   }
 
   if (req.method === "PUT" && url.pathname === "/api/document") {
-    const body = await parseBody(req);
+    const body = documentBody;
     const markdown = typeof body.markdown === "string" ? body.markdown : "";
     const review = body.review && typeof body.review === "object" ? body.review : defaultReview;
-    const updatedAt = nowIso();
     const previousMarkdown = getDocument().markdown;
     const currentUpdatedAt = getDocument().review?.updatedAt;
+    const updatedAt = new Date(Math.max(Date.now(), (Date.parse(currentUpdatedAt) || 0) + 1)).toISOString();
     const incomingUpdatedAt = review.updatedAt;
 
-    if (isOlderTimestamp(incomingUpdatedAt, currentUpdatedAt)) {
+    // Compare the version the editor actually saw. A local keystroke made
+    // later than a concurrent edit is not proof it includes that edit.
+    if (body.baseUpdatedAt !== undefined
+      ? body.baseUpdatedAt !== currentUpdatedAt
+      : isOlderTimestamp(incomingUpdatedAt, currentUpdatedAt)) {
       sendJson(res, 409, {
         error: "Stale document save rejected",
         document: getDocument(),
@@ -2840,12 +2888,14 @@ async function handleApi(req, res) {
       });
     }
 
+    // A successful save acknowledges the actual draft and sidecars on disk.
+    await flushPendingCheckpoint();
     sendJson(res, 200, getDocument());
     return true;
   }
 
   if (req.method === "POST" && url.pathname === "/api/revisions/restore") {
-    const body = await parseBody(req);
+    const body = documentBody;
     const revisionId = typeof body.revisionId === "string" ? body.revisionId : "";
     const revisionState = await readRevisionState();
     const revision = revisionState.revisions.find((item) => item.id === revisionId);
@@ -2901,7 +2951,7 @@ async function handleApi(req, res) {
   }
 
   if (req.method === "POST" && url.pathname === "/api/agent/message") {
-    const body = await parseBody(req);
+    const body = documentBody;
     if (body.document && typeof body.document === "object") {
       setDocument(
         {

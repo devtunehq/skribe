@@ -7,6 +7,7 @@ import {
   disableToneSetup,
   evaluate,
   jsonRequest,
+  insertText,
   makeMarkdownDoc,
   navigate,
   press,
@@ -251,5 +252,88 @@ test("a remote document edit repaints the live editor without a click", async (t
     );
     const text = await editableDocumentText(browser.cdp);
     assert.equal(countOccurrences(text, "Original body."), 0, `stale body still rendered: ${JSON.stringify(text)}`);
+  });
+});
+
+test("typing and saving leave untouched source and unrelated DOM nodes intact", async (t) => {
+  const tail = "\r\n\r\n\r\n* one\r\n* two\r\n\r\n<https://example.org>\r\n\r\n| A | B |\r\n| :--- | ---: |\r\n| 1 | 2 |\r\n";
+  await withApp(t, "Text" + tail, async ({ browser: { cdp }, markdownPath }) => {
+    await evaluate(cdp, "window.original = document.querySelector('table'); true");
+    await placeCaretAtEnd(cdp, "block-0");
+    await insertText(cdp, " edited");
+    await press(cdp, "s", { ctrlKey: true, code: "KeyS", keyCode: 83 });
+    await waitFor(cdp, "Boolean(document.querySelector('.save-pill.is-saved'))");
+    assert.equal(await readFile(markdownPath, "utf8"), "Text edited" + tail);
+    await press(cdp, "Enter", { keyCode: 13 });
+    assert.equal(await evaluate(cdp, "window.original.isConnected"), true);
+    await insertText(cdp, "New paragraph");
+    await waitForFileText(markdownPath, /New paragraph/);
+    assert.equal(await readFile(markdownPath, "utf8"), "Text edited\r\n\r\nNew paragraph" + tail);
+  });
+});
+
+test("a failed save keeps the live draft and retries when the browser comes online", async (t) => {
+  await withApp(t, "Start\n", async ({ browser: { cdp }, markdownPath }) => {
+    await placeCaretAtEnd(cdp, "block-0");
+    await evaluate(cdp, `(() => {
+      const real = window.fetch;
+      window.fetch = (url, init) => {
+        if (url === '/api/document' && init?.method === 'PUT') {
+          window.fetch = real;
+          return Promise.reject(new TypeError("offline"));
+        }
+        return real(url, init);
+      };
+    })()`);
+    await insertText(cdp, " here");
+    await waitFor(cdp, "Boolean(document.querySelector('.save-pill.is-error'))");
+    assert.equal(await readFile(markdownPath, "utf8"), "Start\n");
+    await evaluate(cdp, "window.dispatchEvent(new Event('online'))");
+    await waitFor(cdp, "Boolean(document.querySelector('.save-pill.is-saved'))");
+    assert.equal(await readFile(markdownPath, "utf8"), "Start here\n");
+    assert.equal(await evaluate(cdp, "document.activeElement.textContent"), "Start here");
+  });
+});
+
+test("a remote edit during the typing debounce cannot replace or overwrite either draft", async (t) => {
+  await withApp(t, "Start\n", async ({ browser: { cdp }, markdownPath, server }) => {
+    await waitFor(cdp, "document.documentElement.dataset.eventsConnected === 'true'");
+    const { payload: initial } = await jsonRequest(server.baseUrl, "/api/document");
+    await placeCaretAtEnd(cdp, "block-0");
+    await insertText(cdp, " local");
+    const remote = await jsonRequest(server.baseUrl, "/api/document", {
+      method: "PUT",
+      body: JSON.stringify({ markdown: "Remote\n", review: initial.review })
+    });
+    assert.ok(remote.response.ok);
+    await waitFor(cdp, "Boolean(document.querySelector('.save-pill.is-error'))");
+    assert.equal(await evaluate(cdp, "document.activeElement.textContent"), "Start local");
+    assert.equal(await readFile(markdownPath, "utf8"), "Remote\n");
+  });
+});
+
+test("a slow first save cannot repaint or drop a later edit", async (t) => {
+  await withApp(t, "Start\n", async ({ browser: { cdp }, markdownPath }) => {
+    await waitFor(cdp, "document.documentElement.dataset.eventsConnected === 'true'");
+    await placeCaretAtEnd(cdp, "block-0");
+    await evaluate(cdp, `(() => {
+      const real = window.fetch;
+      window.writes = 0;
+      window.fetch = async (url, init) => {
+        if (url === '/api/document' && init?.method === 'PUT' && ++window.writes === 1) {
+          await new Promise(resolve => { window.releaseFirst = resolve; });
+        }
+        return real(url, init);
+      };
+    })()`);
+    await insertText(cdp, " first");
+    await waitFor(cdp, "window.writes === 1");
+    await insertText(cdp, " second");
+    await press(cdp, "s", { ctrlKey: true, code: "KeyS", keyCode: 83 });
+    assert.equal(await evaluate(cdp, "window.writes"), 1);
+    await evaluate(cdp, "window.releaseFirst()");
+    await waitFor(cdp, "window.writes === 2 && Boolean(document.querySelector('.save-pill.is-saved'))");
+    assert.equal(await readFile(markdownPath, "utf8"), "Start first second\n");
+    assert.equal(await evaluate(cdp, "document.activeElement.textContent"), "Start first second");
   });
 });

@@ -259,6 +259,7 @@ test("a second invocation opens another document in the running server", async (
   try {
     const initial = await jsonRequest(server.baseUrl, "/api/health");
     assert.equal(initial.payload.markdownPath, firstPath);
+    const { payload: previous } = await jsonRequest(server.baseUrl, "/api/document");
 
     const handoff = await runSkribeInvocation({
       port: Number(new URL(server.baseUrl).port),
@@ -274,6 +275,13 @@ test("a second invocation opens another document in the running server", async (
     const opened = await jsonRequest(server.baseUrl, "/api/document");
     assert.equal(opened.payload.fileInfo.markdownPath, secondPath);
     assert.match(opened.payload.markdown, /# Second/);
+    const delayed = await jsonRequest(server.baseUrl, "/api/document", {
+      method: "PUT",
+      body: JSON.stringify({ documentId: previous.id, markdown: "Old draft", review: previous.review })
+    });
+    assert.equal(delayed.response.status, 409);
+    assert.equal((await jsonRequest(server.baseUrl, "/api/document")).payload.markdown, opened.payload.markdown);
+    assert.equal(await readFile(secondPath, "utf8"), opened.payload.markdown);
   } finally {
     await server.stop();
     await rm(rootDir, { recursive: true, force: true });
@@ -528,6 +536,31 @@ test("agent config endpoint updates the same persisted settings", async () => {
 
     const settings = await jsonRequest(server.baseUrl, "/api/settings");
     assert.equal(settings.payload.settings.agentRuntime, "stub");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("concurrent saves from one base have one winner and acknowledge the draft on disk", async () => {
+  const server = await startServer();
+  try {
+    const { payload: initial } = await jsonRequest(server.baseUrl, "/api/document");
+    const save = (markdown) => jsonRequest(server.baseUrl, "/api/document", {
+      method: "PUT",
+      body: JSON.stringify({
+        documentId: initial.id,
+        baseUpdatedAt: initial.review.updatedAt,
+        markdown,
+        review: { ...initial.review, updatedAt: new Date().toISOString() }
+      })
+    });
+    const results = await Promise.all([save("First\n"), save("Second\n")]);
+    assert.deepEqual(results.map(r => r.response.status).sort(), [200, 409]);
+    const winner = results.find(r => r.response.ok).payload;
+    assert.equal(await readFile(initial.fileInfo.markdownPath, "utf8"), winner.markdown);
+    const history = await jsonRequest(server.baseUrl, "/api/revisions");
+    assert.equal(history.payload.revisions.length, 2);
+    assert.equal(history.payload.currentRevisionId, history.payload.revisions[0].id);
   } finally {
     await server.stop();
   }
