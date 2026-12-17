@@ -126,6 +126,7 @@ import {
   trimBlockText
 } from "./proposals";
 import type { InlineProposalChange, InlineProposalReview, ProposalChangeBlock } from "./proposals";
+import { inlineMarkdownTokens } from "./inlineMarkdown";
 import {
   clamp,
   getMarkdownBlockLineSpans,
@@ -134,6 +135,7 @@ import {
   markdownOffsetFromPlainOffset,
   markdownRangeFromPlainRange,
   renderedMarkdownSnippet,
+  tableCellLinkRange,
   visibleMarkdownCharacters
 } from "./markdownRanges";
 import {
@@ -203,6 +205,7 @@ type LinkTargetState = {
   plainStart: number;
   plainEnd: number;
   markdownAtOpen: string;
+  tableCell?: { row: number; column: number };
 };
 type ClipboardPayload = {
   plainText: string;
@@ -816,84 +819,44 @@ function markdownToClipboardText(markdown: string) {
     .trim();
 }
 
-const inlineMarkdownPattern =
-  /`([^`]+)`|!\[([^\]\n]*)\]\(([^)\s]+)\)|\[([^\]\n]+)\]\(([^)\s]+)\)|<((?:https?|mailto):[^>\s]+)>|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*]+)\*|_([^_]+)_|\n/g;
-
-function safeRenderedMarkdownHref(href: string) {
-  const trimmed = href.trim();
-  if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
-  if (/^(?:https?:|mailto:)/i.test(trimmed)) return trimmed;
-  if (/^[a-z][a-z\d+.-]*:/i.test(trimmed)) return null;
-  return trimmed;
-}
-
 function inlineMarkdownNodes(markdown: string, keyPrefix = "inline") {
   if (!markdown) return null;
 
   const nodes: React.ReactNode[] = [];
-  let cursor = 0;
   let key = 0;
-
-  for (const match of markdown.matchAll(inlineMarkdownPattern)) {
-    const start = match.index ?? 0;
-    if (start > cursor) nodes.push(markdown.slice(cursor, start));
-
-    const [raw, code, imageAlt, imageSrc, linkLabel, linkHref, autolink, boldAsterisk, boldUnderscore, strike, italicAsterisk, italicUnderscore] = match;
+  for (const token of inlineMarkdownTokens(markdown)) {
+    if (token.kind === "text") {
+      nodes.push(token.text);
+      continue;
+    }
     const nodeKey = `${keyPrefix}-${key++}`;
-
-    if (code !== undefined) {
-      nodes.push(<code key={nodeKey}>{code}</code>);
-    } else if (imageSrc !== undefined) {
-      // Inline image: display through imagePreviewSrc but keep the original markdown
-      // src in data-md-src so htmlToInlineMarkdown round-trips it (the preview src
-      // may be rewritten to /api/assets for non-http paths).
+    if (token.kind === "image") {
+      // Keep the original source for round trips when the preview uses /api/assets.
       nodes.push(
         <img
           key={nodeKey}
           className="inline-image"
-          src={imagePreviewSrc(imageSrc)}
-          data-md-src={imageSrc}
-          alt={imageAlt ?? ""}
+          src={imagePreviewSrc(token.src)}
+          data-md-src={token.src}
+          alt={token.alt}
           loading="lazy"
         />
       );
-    } else if (linkLabel !== undefined && linkHref !== undefined) {
-      const safeHref = safeRenderedMarkdownHref(linkHref);
+    } else if (token.kind === "link") {
       nodes.push(
-        safeHref ? (
-          <a key={nodeKey} href={safeHref} target="_blank" rel="noreferrer">
-            {linkLabel}
-          </a>
-        ) : (
-          raw
-        )
+        <a key={nodeKey} href={token.href} target="_blank" rel="noreferrer">
+          {token.text}
+        </a>
       );
-    } else if (autolink !== undefined) {
-      // An autolink shows the URL itself as the link text (the <> are hidden).
-      const safeHref = safeRenderedMarkdownHref(autolink);
-      nodes.push(
-        safeHref ? (
-          <a key={nodeKey} href={safeHref} target="_blank" rel="noreferrer">
-            {autolink}
-          </a>
-        ) : (
-          raw
-        )
-      );
-    } else if (boldAsterisk !== undefined || boldUnderscore !== undefined) {
-      nodes.push(<strong key={nodeKey}>{boldAsterisk ?? boldUnderscore}</strong>);
-    } else if (strike !== undefined) {
-      nodes.push(<s key={nodeKey}>{strike}</s>);
-    } else if (italicAsterisk !== undefined || italicUnderscore !== undefined) {
-      nodes.push(<em key={nodeKey}>{italicAsterisk ?? italicUnderscore}</em>);
-    } else {
+    } else if (token.kind === "literal") {
+      nodes.push(token.text);
+    } else if (token.kind === "break") {
       nodes.push(<br key={nodeKey} />);
+    } else {
+      const Tag = token.kind;
+      nodes.push(<Tag key={nodeKey}>{token.text}</Tag>);
     }
-
-    cursor = start + raw.length;
   }
-
-  if (cursor < markdown.length) nodes.push(markdown.slice(cursor));
   return nodes;
 }
 
@@ -918,6 +881,16 @@ function caretRangeFromPoint(x: number, y: number) {
 }
 
 function applyMarkdownLinkToSelection(markdown: string, target: LinkTargetState, href: string) {
+  if (target.tableCell) {
+    if (markdown !== target.markdownAtOpen) return null;
+    const { row, column } = target.tableCell;
+    const range = tableCellLinkRange(markdown, row, column, target.plainStart, target.selectedText);
+    if (!range) return null;
+    const label = escapeMarkdownLinkLabel(target.selectedText).replace(/\|/g, "\\|");
+    const url = escapeMarkdownLinkHref(href).replace(/\|/g, "%7C");
+    return `${markdown.slice(0, range.start)}[${label}](${url})${markdown.slice(range.end)}`;
+  }
+
   const range =
     markdown === target.markdownAtOpen
       ? markdownRangeFromPlainRange(markdown, target.plainStart, target.plainEnd)
@@ -4029,10 +4002,25 @@ function useSkribeController() {
     if (!position) return;
 
     const selectedText = range.toString();
-    const beforeSelection = range.cloneRange();
-    beforeSelection.selectNodeContents(editableBlock);
-    beforeSelection.setEnd(range.startContainer, range.startOffset);
-    const plainStart = beforeSelection.toString().length;
+    const current = stateRef.current;
+    if (!current) return;
+    const isTable = editableBlock instanceof HTMLTableElement;
+    const markdown = isTable ? stateWithPendingLiveCanvasEdit(current).markdown : current.markdown;
+    const block = findBlockById(markdown, blockId);
+    let tableCell: LinkTargetState["tableCell"];
+    let scope = editableBlock;
+    if (isTable) {
+      const cell = startElement?.closest("th, td");
+      const row = cell?.parentElement;
+      if (!(cell instanceof HTMLTableCellElement) || !(row instanceof HTMLTableRowElement) ||
+          !cell.contains(range.endContainer) || cell.closest("table") !== editableBlock || block?.type !== "table") {
+        showTransientToast("Select text in a single table cell to add a link.");
+        return;
+      }
+      scope = cell;
+      tableCell = { row: row.rowIndex, column: cell.cellIndex };
+    }
+    const plainStart = plainOffsetInEditableBlock(scope, range.startContainer, range.startOffset);
     const savedRange = range.cloneRange();
     selectionRangeRef.current = savedRange.cloneRange();
     linkRangeRef.current = savedRange;
@@ -4041,10 +4029,8 @@ function useSkribeController() {
       selectedText,
       plainStart,
       plainEnd: plainStart + selectedText.length,
-      markdownAtOpen: blockNodeToMarkdown(
-        editableBlock,
-        stateRef.current ? findBlockById(stateRef.current.markdown, blockId)?.type : undefined
-      )
+      tableCell,
+      markdownAtOpen: tableCell && block ? block.text : blockNodeToMarkdown(editableBlock, block?.type)
     };
     setLinkDraft(existingHref || "https://");
     setLinkPopover(position);
@@ -4057,7 +4043,16 @@ function useSkribeController() {
     const currentState = stateRef.current;
     if (href && target && currentState) {
       const block = findBlockById(stateWithPendingLiveCanvasEdit(currentState).markdown, target.blockId);
-      const linkedText = block ? applyMarkdownLinkToSelection(block.text, target, href) : null;
+      const matchingType = block && (block.type === "table") === Boolean(target.tableCell);
+      const linkedText = matchingType ? applyMarkdownLinkToSelection(block.text, target, href) : null;
+      // A stale or ambiguous table selection must never fall through to
+      // the generic DOM insertion, which can replace adjacent cells.
+      if (target.tableCell && (!linkedText || linkedText === block?.text)) {
+        if (!linkedText) showTransientToast("Select the table text again before adding a link.");
+        clearCanvasSelectionState();
+        setLinkDraft("");
+        return;
+      }
       if (block && linkedText && linkedText !== block.text) {
         commit(
           (state) => ({
@@ -4089,7 +4084,7 @@ function useSkribeController() {
 
       const editableBlock = getEditableBlockForRange(range);
       const blockId = editableBlock?.dataset.blockId;
-      if (!editableBlock || !blockId) return;
+      if (!editableBlock || !blockId || editableBlock instanceof HTMLTableElement) return;
 
       const selectedText = range.toString();
       if (!selectedText.trim()) return;

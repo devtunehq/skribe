@@ -1,4 +1,5 @@
-import { parseMarkdownBlocks, type BlockSourceRange, type MarkdownBlock } from "./document.ts";
+import { inlineMarkdownTokens } from "./inlineMarkdown.ts";
+import { parseMarkdownBlocks, splitTableRow, type BlockSourceRange, type MarkdownBlock } from "./document.ts";
 
 export interface MarkdownBlockLineSpan {
   id: string;
@@ -219,4 +220,63 @@ export function markdownOffsetFromPlainOffset(markdown: string, plainOffset: num
   return character.linkEnd !== undefined && character.sourceIndex === (character.linkLabelEnd ?? 0) - 1
     ? character.linkEnd
     : character.sourceIndex + 1;
+}
+
+// DOM row zero is the header. Body rows follow the Markdown separator.
+// Map only inside the selected cell so a repeated label in another row
+// can never receive the link. Leave other cells and their spacing intact.
+export function tableCellLinkRange(
+  markdown: string,
+  rowIndex: number,
+  columnIndex: number,
+  plainStart: number,
+  selectedText: string
+): BlockSourceRange | null {
+  if (rowIndex < 0 || columnIndex < 0 || !selectedText.trim()) return null;
+  const lineStart = characterIndexForLine(markdown, rowIndex === 0 ? 1 : rowIndex + 2);
+  const lineEnd = markdown.indexOf("\n", lineStart);
+  const line = markdown.slice(lineStart, lineEnd < 0 ? undefined : lineEnd);
+  const ranges: BlockSourceRange[] = [];
+  const cell = splitTableRow(line, ranges)[columnIndex];
+  if (!cell) return null;
+
+  const tokens = [...inlineMarkdownTokens(cell)];
+  const visible = tokens.map(token => token.text).join("");
+  if (visible.slice(plainStart, plainStart + selectedText.length) !== selectedText) {
+    // Offsets can drift after formatting. Only relocate a unique match.
+    plainStart = visible.indexOf(selectedText);
+    if (plainStart < 0 || plainStart !== visible.lastIndexOf(selectedText)) return null;
+  }
+
+  // The renderer doesn't parse nested links. Only edit plain text or a
+  // whole link, never cross a token boundary or swallow an inline image.
+  let range: BlockSourceRange | undefined;
+  for (const token of tokens) {
+    if (plainStart >= token.text.length) {
+      plainStart -= token.text.length;
+      continue;
+    }
+    if (token.kind === "link" && plainStart === 0 && token.text === selectedText) {
+      range = token;
+    } else if (token.kind === "text" && plainStart + selectedText.length <= token.text.length) {
+      const start = token.start + plainStart;
+      range = { start, end: start + selectedText.length };
+    }
+    break;
+  }
+  if (!range) return null;
+
+  // The parser trims surrounding space and unescapes pipes. Walk the
+  // original source to preserve those escapes outside the selection.
+  const { start, end } = ranges[columnIndex];
+  const raw = line.slice(start, end);
+  let cursor = start + raw.length - raw.trimStart().length;
+  let from = cursor;
+  for (let i = 0; i < range.end; i++) {
+    if (i === range.start) from = cursor;
+    if (line[cursor] === "\\") cursor++;
+    if (line[cursor] !== cell[i]) return null;
+    cursor++;
+  }
+  return { start: lineStart + from, end: lineStart + cursor };
 }

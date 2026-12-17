@@ -152,13 +152,17 @@ export function wordCount(markdown: string) {
   return markdown.trim() ? markdown.trim().split(/\s+/).length : 0;
 }
 
-function splitTableRow(line: string) {
-  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+export function splitTableRow(line: string, ranges?: BlockSourceRange[]) {
+  const trimmed = line.trim();
+  const offset = line.length - line.trimStart().length;
+  let start = offset + (trimmed.startsWith("|") ? 1 : 0);
+  const end = offset + trimmed.length - (trimmed.endsWith("|") ? 1 : 0);
   const cells: string[] = [];
   let cell = "";
   let escaped = false;
 
-  for (const character of trimmed) {
+  for (let i = start; i < end; i++) {
+    const character = line[i];
     if (escaped) {
       // Unescape: keep the escaped character, drop the backslash. Returning clean
       // (unescaped) cell values keeps parse -> serialize idempotent — serialization
@@ -174,6 +178,8 @@ function splitTableRow(line: string) {
     }
     if (character === "|") {
       cells.push(cell.trim());
+      ranges?.push({ start, end: i });
+      start = i + 1;
       cell = "";
       continue;
     }
@@ -181,6 +187,7 @@ function splitTableRow(line: string) {
   }
 
   cells.push(cell.trim());
+  ranges?.push({ start, end });
   return cells;
 }
 

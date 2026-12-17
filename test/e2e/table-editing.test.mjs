@@ -212,3 +212,88 @@ test("Tab in the last cell appends a new row", async (t) => {
     await waitForFileText(markdownPath, /\| 1 \| 2 \|\n\|[ \t]*\|[ \t]*\|/);
   });
 });
+
+async function selectTableText(cdp, row, column, text, endColumn = column) {
+  const selected = await evaluate(cdp, `(() => {
+    const table = document.querySelector('.editable-table');
+    const cells = table.rows[${row}].cells;
+    const walker = document.createTreeWalker(cells[${column}], NodeFilter.SHOW_TEXT);
+    const label = ${JSON.stringify(text)};
+    let node = walker.nextNode();
+    while (node && !node.textContent.includes(label)) node = walker.nextNode();
+    if (!node) return null;
+    const start = node.textContent.indexOf(label);
+    const range = document.createRange();
+    range.setStart(node, start);
+    if (${column} === ${endColumn}) range.setEnd(node, start + label.length);
+    else range.setEndAfter(cells[${endColumn}].lastChild);
+    table.focus();
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    table.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 40, clientY: 40 }));
+    return range.toString();
+  })()`);
+  if (column === endColumn) assert.equal(selected, text);
+  else assert.ok(selected?.length > text.length);
+  const button = '.floating-format-toolbar button[title="Insert link"]';
+  await waitFor(cdp, `!!document.querySelector('${button}')`);
+  await evaluate(cdp, `document.querySelector('${button}').click()`);
+}
+
+async function applyTableLink(cdp, url) {
+  await waitFor(cdp, "!!document.querySelector('.link-popover input')");
+  await evaluate(cdp, `(() => {
+    const input = document.querySelector('.link-popover input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(url)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('.link-popover .primary-button').dispatchEvent(
+      new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+    );
+  })()`);
+}
+
+test("insert-link wraps the selected table cell and preserves the previous row", async (t) => {
+  const md =
+    "| Example | What |\n| --- | --- |\n| Grafana Cloud | Managed observability services for metrics and visualisation. |\n| ClickHouse Cloud | Operating and maintaining PostgreSQL. |\n";
+  await withApp(t, md, async ({ browser: { cdp }, markdownPath }) => {
+    await selectTableText(cdp, 2, 0, "ClickHouse Cloud");
+    await applyTableLink(cdp, "https://clickhouse.com");
+    const saved = await waitForFileText(markdownPath, /clickhouse\.com/);
+    assert.equal(saved, md.replace("ClickHouse Cloud", "[ClickHouse Cloud](https://clickhouse.com)"));
+    await waitFor(cdp, "document.querySelector('.editable-table').rows[2].cells[0].querySelector('a')?.textContent === 'ClickHouse Cloud'");
+  });
+});
+
+test("table links respect duplicate labels, escaped pipes, column alignment and header links", async (t) => {
+  const md = "Name | Name\r\n:--- | ---:\r\nSame |  A \\| B Same\r\nSame | Same\r\n";
+  await withApp(t, md, async ({ browser: { cdp }, markdownPath }) => {
+    await selectTableText(cdp, 1, 1, "Same");
+    await applyTableLink(cdp, "https://example.com/body");
+    const expected = md.replace("B Same", "B [Same](https://example.com/body)");
+    assert.equal(await waitForFileText(markdownPath, /example\.com\/body/), expected);
+    await selectTableText(cdp, 0, 1, "Name");
+    await applyTableLink(cdp, "https://example.com/header");
+    assert.equal(await waitForFileText(markdownPath, /example\.com\/header/),
+      expected.replace("Name | Name", "Name | [Name](https://example.com/header)"));
+  });
+});
+
+test("a selection spanning two cells cannot insert a table link", async (t) => {
+  await withApp(t, TABLE, async ({ browser: { cdp }, markdownPath }) => {
+    await selectTableText(cdp, 0, 0, "A", 1);
+    await waitFor(cdp, "document.querySelector('.toast')?.textContent.includes('single table cell')");
+    assert.equal(await evaluate(cdp, "!!document.querySelector('.link-popover')"), false);
+    assert.equal(await readFile(markdownPath, "utf8"), TABLE);
+  });
+});
+
+test("table links target the first repeated word after literal code markers", async (t) => {
+  const md = "| A | B |\n| --- | --- |\n| `a__` b b | unchanged |\n";
+  await withApp(t, md, async ({ browser: { cdp }, markdownPath }) => {
+    await selectTableText(cdp, 1, 0, "b");
+    await applyTableLink(cdp, "https://example.com/first");
+    assert.equal(await waitForFileText(markdownPath, /example\.com\/first/),
+      md.replace("b b", "[b](https://example.com/first) b"));
+  });
+});
