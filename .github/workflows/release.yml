@@ -1,0 +1,103 @@
+name: npm release
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/check-release.sh
+      - package.json
+      - package-lock.json
+  push:
+    branches: [main]
+    paths: [package.json]
+
+permissions:
+  contents: read
+
+# Node 26.14.0 bundles npm 11.21.3 with staged publishing support.
+env:
+  NODE_VERSION: '26.14.0'
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      release: ${{ steps.version.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Detect version changes on main
+        id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          version=$(jq -er .version package.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            previous=$(git show "$BEFORE:package.json" | jq -er .version)
+            if [[ "$previous" == "$version" ]]; then
+              echo "Version unchanged at $version. Nothing to stage."
+              exit 0
+            fi
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and check the installable package
+        if: github.event_name == 'pull_request' || steps.version.outputs.release == 'true'
+        run: |
+          npm ci
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            google-chrome --version
+            npm test
+            npm run test:e2e
+          else
+            npm run build
+          fi
+          bash scripts/check-release.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.version.outputs.release == 'true'
+        with:
+          name: npm-package
+          path: skribe-editor.tgz
+          if-no-files-found: error
+          retention-days: 2
+
+  stage:
+    needs: package
+    if: >-
+      github.repository == 'devtunehq/skribe' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.package.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: npm
+    concurrency: npm-${{ needs.package.outputs.version }}
+    permissions:
+      id-token: write
+    steps:
+      # No source checkout, dependency install or package scripts in the OIDC job.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+      - name: Stage the tested tarball for npm 2FA approval
+        shell: bash
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          tar -xOf skribe-editor.tgz package/package.json |
+            jq -e --arg version "$VERSION" '.name == "skribe-editor" and .version == $version'
+          args=()
+          if [[ "$VERSION" == *-* ]]; then args=(--tag next); fi
+          npm stage publish ./skribe-editor.tgz --ignore-scripts --access public "${args[@]}" --loglevel=warn
+          echo "Staged skribe-editor@$VERSION from $GITHUB_SHA. Review it in npm account settings → Staged Packages and approve with 2FA." >> "$GITHUB_STEP_SUMMARY"
